@@ -9,3 +9,7 @@ autodesk/**/*.zip
 autodesk/**/bin-local/
 autodesk/**/obj-local/
 autodesk/local/
+cloudflared.exe
+cloudflared-windows-amd64.exe
+DUONG-LINK-HIEN-TAI.txt
+.cloudflared/
