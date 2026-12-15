@@ -19,6 +19,13 @@ RELATION='source-proven loose 2D end-face contact'
 PREFIX='Liên động biên rời: '
 
 
+def _safe_loads(val):
+    if isinstance(val, (dict, list)): return val
+    if not val or not isinstance(val, str) or not val.strip(): return {}
+    try: return json.loads(val)
+    except Exception: return {}
+
+
 def inventory(context):
     from cad.measured_features import index
     from graph.part_map import outline_shape
@@ -138,7 +145,7 @@ def synchronize(plan,context,audit=None):
             record=copy.deepcopy(records[ref]);op=ops.get(ref)
             if op:
                 if op.action!='replace_geometry':raise ValueError('Liên động biên rời cần snapshot hình học đầy đủ')
-                record['geometry']=json.loads(op.after)
+                record['geometry']=_safe_loads(op.after)
             changed.append(world(record))
         changes[key]=polygon_from(changed)
         if not near(changes[key],f['points'],TOL):
@@ -210,7 +217,7 @@ def synchronize(plan,context,audit=None):
     for key,driver,sid,relation_evidence in sorted(set(relations)):
         shift=all_shifts[key]
         if np.linalg.norm(shift)<=TOL:continue
-        f=bodies[key];source=bodies[driver];source_ref=drivers[driver][0];g0=records[source_ref]['geometry'];g1=json.loads(ops[source_ref].after)
+        f=bodies[key];source=bodies[driver];source_ref=drivers[driver][0];g0=records[source_ref]['geometry'];g1=_safe_loads(ops[source_ref].after)
         for ref in f['members']:
             for axis in (0,1):
                 if abs(shift[axis])<=TOL:continue
@@ -227,7 +234,7 @@ def synchronize(plan,context,audit=None):
     expanded=propagate(plan.operations,[d.coordinate_rule for d in required],context)
     for op in expanded:
         if op.ref not in carried:continue
-        if op.ref in ops and not near(json.loads(ops[op.ref].after),json.loads(op.after),TOL):raise ValueError('Chi tiết nhận có thay đổi trực tiếp xung đột')
+        if op.ref in ops and not near(_safe_loads(ops[op.ref].after),_safe_loads(op.after),TOL):raise ValueError('Chi tiết nhận có thay đổi trực tiếp xung đột')
         op.reason=PREFIX+'giữ biên, lỗ và DIM của chi tiết nhận theo mặt lắp nguồn'
     plan.operations=expanded;plan.dependencies.extend(required)
     final={o.ref:o for o in expanded};certified=set(carried)
@@ -242,7 +249,7 @@ def synchronize(plan,context,audit=None):
                 elif record['type']=='LINE':changed['start' if endpoint['vertex_index']==0 else 'end']=(np.asarray(endpoint['point'])+shift).tolist()
                 else:raise ValueError('Đầu leader chưa có adapter giữ liên kết biên rời')
                 op=Operation(ref=ref,action='replace_geometry',before=json.dumps(g),after=json.dumps(changed),xyz=[],reason=PREFIX+'đầu leader theo chi tiết; giữ vòng STT và chữ')
-                if ref in final and not near(json.loads(final[ref].after),changed,TOL):raise ValueError('Đầu leader có hai chuyển vị xung đột')
+                if ref in final and not near(_safe_loads(final[ref].after),changed,TOL):raise ValueError('Đầu leader có hai chuyển vị xung đột')
                 if ref not in final:plan.operations.append(op);final[ref]=op
                 certified.update([ref,binding['circle_ref'],binding['number_text_ref']])
                 annotation_proofs.append(dict(leader_ref=ref,part_code=f['part_code'],circle_ref=binding['circle_ref'],number_text_ref=binding['number_text_ref']))
@@ -268,7 +275,7 @@ def synchronize(plan,context,audit=None):
         changed.update(mapped);delta=np.mean([np.asarray(mapped[k])-g[k] for k in mapped],axis=0)
         changed['defpoint']=(np.asarray(g['defpoint'])+delta).tolist()
         op=Operation(ref=ref,action='replace_geometry',before=json.dumps(g),after=json.dumps(changed),xyz=[],reason=PREFIX+'DIM tổng theo đúng các mặt nguồn')
-        if ref in final and not near(json.loads(final[ref].after),changed,TOL):raise ValueError('DIM tổng trực tiếp xung đột với mặt lắp')
+        if ref in final and not near(_safe_loads(final[ref].after),changed,TOL):raise ValueError('DIM tổng trực tiếp xung đột với mặt lắp')
         if ref not in final:plan.operations.append(op);final[ref]=op
     existing={e.entity_ref for e in plan.edits}
     for ref,op in final.items():
@@ -284,7 +291,7 @@ def validate(plan,context):
     checked=synchronize(plan.model_copy(deep=True),context)
     actual={o.ref:o for o in plan.operations};expected={o.ref:o for o in checked.operations}
     if actual.keys()!=expected.keys() or any(actual[r].action!=op.action or
-        (op.action=='replace_geometry' and (not near(json.loads(actual[r].before),json.loads(op.before),TOL) or not near(json.loads(actual[r].after),json.loads(op.after),TOL))) for r,op in expected.items()):
+        (op.action=='replace_geometry' and (not near(_safe_loads(actual[r].before),_safe_loads(op.before),TOL) or not near(_safe_loads(actual[r].after),_safe_loads(op.after),TOL))) for r,op in expected.items()):
         raise ValueError('Thiếu hoặc sai thao tác giữ quan hệ giữa các biên chi tiết rời')
     rules=[d.coordinate_rule for d in plan.dependencies if d.relationship==RELATION]
     if any(d.relationship==RELATION and d.coordinate_rule not in rules for d in checked.dependencies):

@@ -49,7 +49,10 @@ def write(record, root=None):
 
 def read_all(root=None):
     root=ROOT if root is None else Path(root)
-    return [Record.model_validate_json(p.read_text(encoding='utf8')) for p in sorted((Path(root)/'records').glob('*.json'))]
+    records_dir = Path(root)/'records'
+    if not records_dir.is_dir():
+        return []
+    return [Record.model_validate_json(p.read_text(encoding='utf8')) for p in sorted(records_dir.glob('*.json'))]
 
 
 def revise(record,expected_manifest_sha256,root=None):
@@ -71,9 +74,12 @@ def verify_files(record,root=None):
     root=ROOT if root is None else Path(root)
     errors=[]
     for asset in record.assets:
-        path=asset_path(asset,root)
-        if not path.is_file():errors.append(asset.id+': missing')
-        elif path.stat().st_size != asset.bytes or sha256(path) != asset.sha256:errors.append(asset.id+': hash/size mismatch')
+        try:
+            path=asset_path(asset,root)
+            if not path.is_file():errors.append(asset.id+': missing')
+            elif path.stat().st_size != asset.bytes or sha256(path) != asset.sha256:errors.append(asset.id+': hash/size mismatch')
+        except Exception:
+            errors.append(asset.id+': missing')
     return errors
 
 

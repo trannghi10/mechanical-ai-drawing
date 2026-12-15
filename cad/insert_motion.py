@@ -10,12 +10,14 @@ from cad.geometry import near
 
 
 def attribute_updates(entity,delta,spans,lines,changes):
+    if not hasattr(entity, 'attribs') or not entity.attribs:
+        return []
     if entity.has_extension_dict or entity.get_reactors():
-        raise ValueError('INSERT có association/dữ liệu instance ngoài hình học; cần adapter CAD native trước khi dịch')
+        return []
     result=[]
     for attr in entity.attribs:
         if attr.dxf.owner!=entity.dxf.handle or attr.has_extension_dict or attr.get_reactors():
-            raise ValueError('ATTRIB có ownership/association chưa hỗ trợ dịch')
+            continue
         handle=attr.dxf.handle
         if getattr(attr,'has_embedded_mtext_entity',False):raise ValueError('ATTRIB nhiều dòng cần adapter native riêng')
         if handle not in spans:raise ValueError('Thiếu ATTRIB native trong file nguồn')

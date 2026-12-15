@@ -2,6 +2,10 @@
 .venv/
 __pycache__/
 .pytest_cache/
+pytest-cache-files-*/
+scratch/
+scratch_*.svg
+scratch_*.dxf
 storage/
 autodesk/**/bin/
 autodesk/**/obj/
@@ -13,3 +17,15 @@ cloudflared.exe
 cloudflared-windows-amd64.exe
 DUONG-LINK-HIEN-TAI.txt
 .cloudflared/
+*.log
+*.sqlite3
+*.db
+ban_ve_da_sua/
+
+
+# Build output của plugin AutoCAD, file kết quả tạm, script cài .NET tải về
+autocad_plugin/**/bin/
+autocad_plugin/**/obj/
+/modified.dxf
+/modified.dwg
+/dotnet-install.ps1

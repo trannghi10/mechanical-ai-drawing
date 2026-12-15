@@ -5,15 +5,60 @@ from threading import RLock
 from pathlib import Path
 import ezdxf
 from ezdxf.addons.drawing import Frontend, RenderContext, svg, layout
-from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy
+from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy, HatchPolicy
 import cad.renderer_patch
+from cad.safe_loader import safe_readfile
 
-CAD_LOCK = RLock()
+from contextvars import ContextVar
+
+CURRENT_DOCUMENT_ID = ContextVar("CURRENT_DOCUMENT_ID", default=None)
+_GLOBAL_CAD_LOCK = RLock()
+_DOC_LOCKS = {}
+_DOC_LOCKS_GUARD = RLock()
+
+
+def get_document_lock(document_id: str = None) -> RLock:
+    """Returns an isolated re-entrant lock for a specific document.
+    Ensures safe, non-blocking concurrent modifications across multiple distinct drawings,
+    while reliably serializing access to the same drawing."""
+    if not document_id:
+        return _GLOBAL_CAD_LOCK
+    with _DOC_LOCKS_GUARD:
+        lock = _DOC_LOCKS.get(document_id)
+        if lock is None:
+            lock = RLock()
+            _DOC_LOCKS[document_id] = lock
+        return lock
+
+
+class DynamicCADLock:
+    """Intelligent dynamic lock that routes to document-isolated RLock when
+    a document context is active, eliminating global bottlenecks for multi-user CAD editing."""
+    def __enter__(self):
+        doc_id = CURRENT_DOCUMENT_ID.get(None)
+        target = get_document_lock(doc_id)
+        target.acquire()
+        return target
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        doc_id = CURRENT_DOCUMENT_ID.get(None)
+        get_document_lock(doc_id).release()
+
+    def acquire(self, blocking=True, timeout=-1):
+        doc_id = CURRENT_DOCUMENT_ID.get(None)
+        return get_document_lock(doc_id).acquire(blocking=blocking, timeout=timeout)
+
+    def release(self):
+        doc_id = CURRENT_DOCUMENT_ID.get(None)
+        return get_document_lock(doc_id).release()
+
+
+CAD_LOCK = DynamicCADLock()
 
 
 @lru_cache(maxsize=16)
 def _load_document(path,mtime_ns,size):
-    return ezdxf.readfile(path)
+    return safe_readfile(path)
 
 
 def load_document(path):
@@ -26,11 +71,31 @@ load_document.cache_info=_load_document.cache_info
 
 
 def text_of(entity):
+    raw = None
     if entity.dxftype() == 'MTEXT':
-        return entity.plain_text()
-    if entity.dxftype() in ('TEXT', 'ATTRIB', 'ATTDEF'):
-        return entity.dxf.get('text', '')
-    return None
+        raw = entity.plain_text()
+    elif entity.dxftype() in ('TEXT', 'ATTRIB', 'ATTDEF'):
+        raw = entity.dxf.get('text', '')
+    if not raw:
+        return raw
+    # Decode legacy TCVN3 / VNI encodings & AutoCAD %%C/%%P/%%D escapes once during read
+    if '%%' in raw or any(ord(ch) > 127 for ch in raw):
+        try:
+            from backend.services.vn_cad_encoding import decode_cad_text
+            style_name = str(entity.dxf.get('style', '') or '') if hasattr(entity, 'dxf') else ''
+            font_file = ''
+            doc = getattr(entity, 'doc', None)
+            if doc is not None and style_name:
+                try:
+                    st = doc.styles.get(style_name)
+                    if st is not None:
+                        font_file = str(getattr(st.dxf, 'font', '') or '')
+                except Exception:
+                    pass
+            return decode_cad_text(raw, font_file=font_file, style_name=style_name)
+        except Exception:
+            pass
+    return raw
 
 
 def block_text(doc, name, seen=None):
@@ -157,12 +222,13 @@ def discover(path):
         item['instance_count'] = usages.get(item['name'], 1)
         
     seen_block_names = {i['name'] for i in items if i['kind'] == 'block'}
-    user_blocks = [b.name for b in doc.blocks if not b.name.startswith('*')]
+    user_blocks = [b.name for b in doc.blocks if not (b.name.upper().startswith(('*D', '*T', '*MODEL', '*PAPER')) or b.name.upper() in ('MODEL', 'PAPER'))]
     geom_types = {'LINE', 'LWPOLYLINE', 'POLYLINE', 'ARC', 'CIRCLE', 'ELLIPSE', 'SPLINE', 'SOLID', '3DFACE', 'MESH', 'TRACE', 'WIPEOUT', 'MLINE', 'REGION', '3DSOLID', 'BODY'}
     
     for b in doc.blocks:
         b_name = b.name
-        if b_name in seen_block_names or b_name.startswith(('*Model_Space', '*Paper_Space')):
+        b_upper = b_name.upper()
+        if b_name in seen_block_names or b_upper.startswith(('*D', '*T', '*MODEL', '*PAPER')) or b_upper in ('MODEL', 'PAPER'):
             continue
         b_ents = list(b)
         if not b_ents:
@@ -218,6 +284,46 @@ def discover(path):
         ))
         seen_block_names.add(b_name)
 
+    if not any(i.get('category') == 'mechanical_part' for i in items):
+        msp = doc.modelspace()
+        msp_ents = list(msp)
+        geom_ents = [e for e in msp_ents if e.dxftype() in geom_types]
+        if geom_ents or msp_ents:
+            msp_types = dict(Counter(e.dxftype() for e in msp_ents))
+            msp_size = ''
+            if geom_ents:
+                try:
+                    import ezdxf.bbox
+                    box = ezdxf.bbox.extents(geom_ents)
+                    if box.has_data:
+                        msp_size = f"{round(box.size.x, 1)}x{round(box.size.y, 1)}mm"
+                except Exception:
+                    pass
+            msp_dims = []
+            for e in msp_ents:
+                if e.dxftype() == 'DIMENSION':
+                    dt = getattr(e.dxf, 'text', '') or str(round(float(getattr(e.dxf, 'actual_measurement', 0)), 2))
+                    if dt: msp_dims.append(dt)
+            msp_texts = [text_of(e) for e in msp_ents if text_of(e)]
+            items.insert(0, dict(
+                id='modelspace_main',
+                kind='modelspace',
+                category='mechanical_part',
+                display_name=f"Bản vẽ chính (ModelSpace)" + (f" ({msp_size})" if msp_size else ""),
+                bounding_size=msp_size,
+                name='ModelSpace',
+                layout='Model',
+                layer='0',
+                position=[0, 0, 0],
+                texts=msp_texts[:20],
+                attributes={},
+                entity_count=len(msp_ents),
+                entity_types=msp_types,
+                instance_count=1,
+                dimensions=msp_dims,
+                read_status='read'
+            ))
+
     return dict(units=doc.units, layouts=[s.name for s in doc.layouts],
                 entity_counts=dict(counts), items=items,
                 block_definitions=user_blocks,
@@ -228,6 +334,19 @@ def discover(path):
 
 def preview(path, handle):
     doc = load_document(str(path))
+    if handle == 'modelspace_main':
+        backend = svg.SVGBackend()
+        renderer = Frontend(RenderContext(doc), backend, config=Configuration(
+            color_policy=ColorPolicy.COLOR, background_policy=BackgroundPolicy.WHITE,
+            hatch_policy=HatchPolicy.NORMAL, min_hatch_line_distance=0.1))
+        renderer.set_background('#ffffff')
+        renderer.draw_entities(list(doc.modelspace()))
+        try:
+            backend.finalize()
+            return cad.renderer_patch.enhance_svg_stroke_weights(backend.get_string(layout.Page(240, 180)))
+        except Exception:
+            pass
+
     entity = doc.entitydb.get(handle)
     block = None
     if entity is None or entity.dxftype() not in ('INSERT', 'ACAD_TABLE'):
@@ -238,7 +357,8 @@ def preview(path, handle):
             raise ValueError('Đối tượng không thuộc danh mục')
     backend = svg.SVGBackend()
     renderer = Frontend(RenderContext(doc), backend, config=Configuration(
-        color_policy=ColorPolicy.BLACK, background_policy=BackgroundPolicy.WHITE))
+        color_policy=ColorPolicy.COLOR, background_policy=BackgroundPolicy.WHITE,
+        hatch_policy=HatchPolicy.NORMAL, min_hatch_line_distance=0.1))
     renderer.set_background('#ffffff')
     if block:
         renderer.draw_entities(list(block))
@@ -251,7 +371,7 @@ def preview(path, handle):
         renderer.draw_entities([entity])
     try:
         backend.finalize()
-        return backend.get_string(layout.Page(240, 180))
+        return cad.renderer_patch.enhance_svg_stroke_weights(backend.get_string(layout.Page(240, 180)))
     except (ValueError, Exception):
         name = getattr(entity.dxf, 'name', 'Block') if entity else (getattr(block, 'name', 'Block') if block else 'Block')
         return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" width="240" height="180">'

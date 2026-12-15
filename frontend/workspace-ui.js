@@ -1,31 +1,63 @@
 /* Presentation helpers; CAD selection, plans and rendering remain in the existing engine. */
 (() => {
   const byId=id=>document.getElementById(id);
-  const scroll=id=>byId(id)?.scrollIntoView({block:'start',behavior:'smooth'});
+  const scroll=id=>byId(id)?.scrollIntoView({block:'nearest',behavior:'smooth'});
   let host;
   const activate=id=>{
     for(const button of document.querySelectorAll('.step'))button.classList.toggle('active',button.id===id);
   };
-  byId('stepUpload').onclick=()=>{activate('stepUpload');scroll('fileLibrary')};
+  window.activateWorkflowStep = activate;
+
+  byId('stepUpload').onclick=()=>{
+    activate('stepUpload');
+    scroll('fileLibrary');
+  };
+
   byId('stepSelect').onclick=()=>{
     if(analyzing||creatingRevision)return;
+    if(!doc){
+      activate('stepUpload');
+      byId('status').textContent='Vui lòng chọn hoặc tải file CAD để mở danh sách bản vẽ.';
+      scroll('fileLibrary');
+      return;
+    }
     byId('workspace').classList.remove('request-mode');
     if(workItem)byId('chooseDrawing').click();
-    activate('stepSelect');scroll('catalogTools');
+    activate('stepSelect');
+    scroll('catalogTools');
   };
+
   byId('stepRequest').onclick=()=>{
-    if(!doc){byId('status').textContent='Mở file trước khi nhập yêu cầu chỉnh sửa.';scroll('fileLibrary');return}
-    if(!workItem&&!byId('wholeDocumentRequest').checked){byId('status').textContent='Chọn hình hoặc bật tìm chi tiết trong toàn file.';scroll('catalogTools');return}
+    if(!doc){
+      activate('stepUpload');
+      byId('status').textContent='Vui lòng mở file CAD trước khi nhập yêu cầu chỉnh sửa.';
+      scroll('fileLibrary');
+      return;
+    }
     if(workItem&&!byId('workspace').classList.contains('focused'))focusItem(workItem);
     byId('workspace').classList.add('request-mode');
-    if(!workItem)byId('editTarget').textContent='Tìm chi tiết trên toàn file đang mở; tự mở rộng các khung có liên kết nguồn.';
-    activate('stepRequest');scroll('editorPanel');byId('changeRequest').focus();
+    activate('stepRequest');
+    scroll('editorPanel');
+    byId('changeRequest')?.focus();
   };
+
   byId('stepResult').onclick=()=>{
-    if(!workItem){byId('status').textContent='Mở file và chọn bản vẽ để xem kết quả.';scroll('fileLibrary');return}
-    if(!byId('workspace').classList.contains('focused'))focusItem(workItem);
-    activate('stepResult');scroll('changeResult');
-    if(!byId('changeResult').children.length){byId('changeStatus').textContent='Chưa có kết quả trong phiên này. Phân tích yêu cầu hoặc mở bản sửa trong lịch sử.';byId('planHistory').closest('details').open=true}
+    if(!doc){
+      activate('stepUpload');
+      byId('status').textContent='Vui lòng mở file CAD trước.';
+      scroll('fileLibrary');
+      return;
+    }
+    activate('stepResult');
+    const banner = byId('quickDownloadBanner');
+    if(banner && !banner.hidden){
+      scroll('quickDownloadBanner');
+    } else if(byId('changeResult').children.length){
+      scroll('changeResult');
+    } else {
+      byId('changeStatus').textContent='Chưa có bản sửa mới. Nhập yêu cầu tại Bước 3 và bấm "🚀 THỰC HIỆN CHỈNH SỬA BẢN VẼ" để xuất bản vẽ.';
+      scroll('editorPanel');
+    }
   };
   function latestScopedRevision(){
     if(window.activeRevision&&(!doc||window.activeRevision.document_id===doc||!window.activeRevision.document_id))return window.activeRevision;
@@ -37,7 +69,48 @@
     }
     return revisionItems.find(r=>!r.document_id||r.document_id===doc)||revisionItems[0]||null;
   }
+  function showDownloadPreparingNotification(info={}){
+    const format=(info.format||'DWG').toUpperCase();
+    const oldModal=document.getElementById('downloadPreparingModal');
+    if(oldModal)oldModal.remove();
+
+    const modal=document.createElement('div');
+    modal.id='downloadPreparingModal';
+    modal.className='download-preparing-modal-overlay';
+    modal.setAttribute('role','dialog');
+    modal.setAttribute('aria-modal','true');
+    modal.innerHTML=`
+      <div class="download-preparing-card">
+        <div class="preparing-spinner-ring"></div>
+        <div class="preparing-card-title">⏳ Đang chuẩn bị tải bản vẽ xem trước...</div>
+        <div class="preparing-card-desc" id="preparingCardDesc">${info.status || `Đang tổng hợp và chuẩn bị đóng gói file ${format} xem trước từ dữ liệu CAD...`}</div>
+        <div class="preparing-progress-bar">
+          <div class="preparing-progress-fill"></div>
+        </div>
+        <div class="preparing-note">Trình duyệt sẽ tự động tải file về máy khi hoàn tất. Vui lòng đợi trong giây lát.</div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+  }
+  window.showDownloadPreparingNotification=showDownloadPreparingNotification;
+
+  function updateDownloadPreparingStatus(text){
+    const el=document.getElementById('preparingCardDesc');
+    if(el&&text)el.textContent=text;
+  }
+  window.updateDownloadPreparingStatus=updateDownloadPreparingStatus;
+
+  function hideDownloadPreparingNotification(){
+    const modal=document.getElementById('downloadPreparingModal');
+    if(modal){
+      modal.classList.add('modal-fade-out');
+      setTimeout(()=>{if(modal.isConnected)modal.remove();},320);
+    }
+  }
+  window.hideDownloadPreparingNotification=hideDownloadPreparingNotification;
+
   function showDownloadSuccessNotification(info={}){
+    hideDownloadPreparingNotification();
     const format=(info.format||'DWG').toUpperCase();
     const revisionId=info.revisionId||'';
     const oldToast=document.getElementById('downloadSuccessToast');
@@ -92,6 +165,7 @@
     const bannerStatus=byId('quickBannerStatus');
     const dwgBtn=byId('btnQuickDwgDownload'),dxfBtn=byId('btnQuickDxfDownload');
     dwgBtn.disabled=true;dxfBtn.disabled=true;
+    showDownloadPreparingNotification({format, status: `Đang kiểm tra và chuẩn bị file ${format.toUpperCase()} xem trước...`});
     if(bannerStatus)bannerStatus.textContent=`Đang kiểm tra và chuẩn bị file ${format.toUpperCase()} xem trước…`;
     try{
       const exportsList=await api(`/documents/${doc}/revisions/${revision.id}/exports`).catch(()=>({items:[]}));
@@ -101,7 +175,9 @@
         if(bannerStatus)bannerStatus.textContent=`✅ Đã tải file ${format.toUpperCase()} toàn bộ tài liệu gốc kèm thay đổi (bản sửa #${revision.id.slice(0,8)}). Bấm nút màu xanh nếu trình duyệt chưa tự mở file.`;
         return;
       }
-      if(bannerStatus)bannerStatus.textContent=`1/2 · Đang tạo file ${format.toUpperCase()} toàn bộ tài liệu gốc kèm thay đổi…`;
+      const prepMsg=`1/2 · Đang tạo file ${format.toUpperCase()} toàn bộ tài liệu gốc kèm thay đổi…`;
+      if(bannerStatus)bannerStatus.textContent=prepMsg;
+      updateDownloadPreparingStatus(prepMsg);
       const job=await api(`/documents/${doc}/revisions/${revision.id}/exports`,{
         method:'POST',
         headers:{'Content-Type':'application/json'},
@@ -109,7 +185,9 @@
       });
       let currentJob=job;
       while(currentJob.status==='queued'||currentJob.status==='running'){
-        if(bannerStatus)bannerStatus.textContent=currentJob.message||`Đang xuất file ${format.toUpperCase()}…`;
+        const statusMsg=currentJob.message||`Đang xuất file ${format.toUpperCase()}…`;
+        if(bannerStatus)bannerStatus.textContent=statusMsg;
+        updateDownloadPreparingStatus(statusMsg);
         await new Promise(r=>setTimeout(r,1500));
         currentJob=await api(`/documents/${doc}/revisions/${revision.id}/exports/${currentJob.id}`);
       }
@@ -120,6 +198,7 @@
         throw Error(currentJob.message||'Không thể tạo file');
       }
     }catch(err){
+      hideDownloadPreparingNotification();
       if(bannerStatus)bannerStatus.textContent='Lỗi tải file: '+err.message;
       byId('changeStatus').textContent=err.message;
     }finally{
@@ -189,28 +268,20 @@
     const control=downloadControl();
     const activeRev=doc&&window.activeRevision&&(!doc||window.activeRevision.document_id===doc||!window.activeRevision.document_id)?window.activeRevision:null;
 
-    // 1. If active revision was already created and loaded, download DWG
-    if(activeRev){
-      await downloadRevisionDirect('dwg');
-      return;
-    }
-
-    // 2. If a plan has been generated with create-dwg button ready
-    if(control&&!control.disabled){
-      control.click();
-      scroll('changeResult');
-      return;
-    }
-
-    // 3. If user typed a request, run automated pipeline
+    // 1. If user typed a request, run automated pipeline (supports sequential/chained editing)
     if(hasRequestText){
       if(typeof window.submitDrawingRequest==='function'){
-        window.submitDrawingRequest(null,null,true);
+        window.submitDrawingRequest(null,null,false);
       }else if(byId('analyze')){
         byId('analyze').click();
       }
       return;
     }
+
+    // 2. If no request typed yet: focus input and prompt user, DO NOT run or auto-download old edits!
+    byId('changeRequest')?.focus();
+    byId('changeStatus').textContent='Vui lòng nhập yêu cầu chỉnh sửa (ví dụ: đổi chi tiết 18 từ 378mm thành 390mm) vào ô bên dưới trước khi thực hiện.';
+    return;
 
     // 4. If no request: prompt user clearly, DO NOT default to old revisions!
     byId('changeRequest')?.focus();

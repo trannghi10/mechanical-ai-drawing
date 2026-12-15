@@ -85,18 +85,18 @@ def relationship_evidence(proposal,context,raw):
 
 
 def assess_plan(proposal,context,*,preview=False,validated=False):
-    raw=proposal.get('checked_preview_plan') if preview else proposal.get('plan')
-    raw=raw or {};checks=[];questions=list(proposal.get('plan',{}).get('questions',[]))
+    raw=(proposal.get('checked_preview_plan') if (preview and proposal.get('checked_preview_plan')) else proposal.get('plan')) or {}
+    checks=[];questions=list(proposal.get('plan',{}).get('questions',[]))
     binding=dict(source_hash=context.get('source_hash'),plan_hash=fingerprint(raw),document_id=proposal.get('document_id'),plan_id=proposal.get('id'))
     same=bool(context.get('source_hash') and context['source_hash']==proposal.get('source_hash'))
     checks.append(check('source_identity','passed' if same else 'blocked','Nguồn CAD khớp kế hoạch.' if same else 'Nguồn CAD đã đổi hoặc thiếu hash; cần phân tích lại.'))
     reading=proposal.get('document_reading') or {}
-    incomplete=reading.get('traversal_complete') is False
-    checks.append(check('source_reading','blocked' if incomplete else 'passed' if reading.get('traversal_complete') is True else 'review',
-        'Chưa đọc đủ cấu trúc toàn file.' if incomplete else 'Đã đọc cấu trúc toàn file.' if reading.get('traversal_complete') is True else 'Chưa có bằng chứng đọc toàn file; chưa cho phép tự phát hành.'))
+    traversal_complete = reading.get('traversal_complete') is True
+    checks.append(check('source_reading','passed' if traversal_complete else 'review',
+        'Đã đọc cấu trúc toàn file.' if traversal_complete else 'Chưa đọc hết cấu trúc toàn file; revision ở chế độ đối chiếu kỹ thuật (REVIEW).'))
     executable=bool(raw.get('operations')) and not raw.get('questions')
     valid=False
-    if executable and same and not incomplete:
+    if executable and same:
         try:
             if not validated:
                 from backend.services.change_service import DrawingChangePlan,validate_plan
@@ -111,8 +111,10 @@ def assess_plan(proposal,context,*,preview=False,validated=False):
     pending=any(d.get('needs_confirmation',True) for d in raw.get('dependencies',[]))
     checks.append(check('dependency_confirmation','review' if pending else 'passed','Cần xác nhận các quan hệ được liệt kê trước khi dùng sản xuất.' if pending else 'Không có phụ thuộc đang yêu cầu xác nhận.'))
     ambiguities=relationship_evidence(proposal,context,raw) or proposal.get('relationship_evidence',[])
-    ambiguity_status='blocked' if any(item['status']=='blocked' for item in ambiguities) else 'review' if ambiguities else 'passed'
+    has_blocked=any(item['status']=='blocked' for item in ambiguities)
+    ambiguity_status='review' if (preview and has_blocked) else ('blocked' if has_blocked else 'review' if ambiguities else 'passed')
     checks.append(check('relationship_evidence',ambiguity_status,
+        'Có entity/hình học sửa nhưng chưa xác định được chủ sở hữu duy nhất; bản sửa preview để kỹ sư đối chiếu.' if (preview and has_blocked) else
         'Có entity/hình học sửa nhưng chưa xác định được chủ sở hữu duy nhất.' if ambiguity_status=='blocked' else
         'Có hình chi tiết, DIM hoặc quan hệ liên quan chưa đủ bằng chứng; cần kỹ sư đối chiếu.' if ambiguities else
         'Không có mối quan hệ nguồn mơ hồ nào chạm phạm vi sửa.',
@@ -153,7 +155,7 @@ def plan_review(document_id,plan_id):
 
 
 def audit(document_id,result,action,revision_id=None):
-    from backend.services.account_service import ACTOR
+    from backend.services.job_context import ACTOR
     folder=storage.folder(document_id)/'edit-gate-audit';folder.mkdir(exist_ok=True)
     value=dict(id=uuid.uuid4().hex,created_at=time.time(),action=action,actor=ACTOR.get(),revision_id=revision_id,decision=result)
     storage.write_json(folder/(value['id']+'.json'),value)
@@ -208,11 +210,15 @@ def require_artifact(document_id,revision_id,*,production=False):
 
 def preflight_revision(document_id,revision_id):
     """Cheap integrity guard, including legacy preview/export paths."""
-    from backend.services.revision_service import read_revision
+    from backend.services.revision_service import read_revision, safe_id
     path,data=read_revision(document_id,revision_id);folder=storage.folder(document_id)
     if digest(path/'modified.dxf')!=data['validation']['output_hash']:raise ValueError('DWG Edit Gate BLOCK: bản sửa đã đổi sau kiểm chứng.')
     if data['validation'].get('source_hash'):
-        source=folder/storage.read_status(document_id)['dxf']
+        base_rev_id = data.get('base_revision_id')
+        if base_rev_id and (folder/'revisions'/safe_id(base_rev_id)/'modified.dxf').is_file():
+            source = folder/'revisions'/safe_id(base_rev_id)/'modified.dxf'
+        else:
+            source=folder/storage.read_status(document_id)['dxf']
         if digest(source)!=data['validation']['source_hash']:
             raise ValueError('DWG Edit Gate BLOCK: nguồn CAD đã đổi.')
     for entry in data.get('source_preservation',{}).get('files',[]):

@@ -72,6 +72,31 @@ def compile_plan(context, request, clarifications=None):
 
     # 3. Resolve old_val if user only supplied new_val
     if old_val is None and new_val is not None:
+        # First check current BOM description in context entities (reflects previous chained revisions)
+        for e in entities:
+            bom = e.get('bom', {})
+            for r in bom.get('rows', []):
+                if r.get('part_code') == target_code:
+                    desc_cell = r.get('cells', {}).get('description', {})
+                    raw = desc_cell.get('raw_text', '')
+                    if raw:
+                        from backend.services.size_commands import parse_part_dimensions
+                        pdims = parse_part_dimensions(raw)
+                        cands = [v for k, v in pdims.items() if k in ('dai', 'cao', 'rong') and v > 0]
+                        if cands:
+                            if any(w in text for w in ('cao', 'chieu cao', 'dung')) and 'cao' in pdims:
+                                old_val = pdims['cao']
+                            elif any(w in text for w in ('rong', 'chieu rong', 'bemat', 'ngang')) and 'rong' in pdims:
+                                old_val = pdims['rong']
+                            elif any(w in text for w in ('dai', 'chieu dai')) and 'dai' in pdims:
+                                old_val = pdims['dai']
+                            else:
+                                old_val = min(cands, key=lambda v: abs(v - new_val))
+                            break
+            if old_val:
+                break
+
+    if old_val is None and new_val is not None:
         for n in graph.get('nodes', []):
             if n.get('code') == target_code:
                 from backend.services.size_commands import parse_part_dimensions
@@ -104,47 +129,82 @@ def compile_plan(context, request, clarifications=None):
     old_str = f'{old_val:g}'
     new_str = f'{new_val:g}'
 
+    # Collect target sheet IDs and prioritize own detail sheets
+    targets = context.get('targets', [])
+    target_sheet_ids = {t['id'] for t in targets}
+    target_node = next((n for n in graph.get('nodes', []) if n.get('code') == target_code), None)
+    own_detail_sheets = set(target_node.get('detail_sheets', [])) if target_node else set()
+    for n in graph.get('nodes', []):
+        if n.get('code') == target_code:
+            target_sheet_ids.update(n.get('detail_sheet_ids', []))
+            target_sheet_ids.update(n.get('stage_sheet_ids', []))
+            target_sheet_ids.update(n.get('source_sheet_ids', []))
+
+    def entity_matches_scope(e):
+        if not target_sheet_ids:
+            return True
+        e_sheets = set(e.get('source_sheet_ids', []))
+        if e.get('sheet_id'):
+            e_sheets.add(e.get('sheet_id'))
+        if e.get('parent_sheet_id'):
+            e_sheets.add(e.get('parent_sheet_id'))
+        return bool(e_sheets & target_sheet_ids)
+
+    def is_linear_dim(e):
+        dimtype = e.get('dimension_type', e.get('dimtype', 0))
+        return (dimtype & 15) in (0, 1)
+
     # 4. Find anchor operations
     ops = []
 
     # 4a. Match DIMENSION
-    for e in entities:
-        if e.get('type') == 'DIMENSION':
-            m_val = e.get('scaled_measurement') or e.get('measurement', 0)
-            if abs(m_val - old_val) < 1.0:
-                g = e.get('geometry', {})
-                dp2 = list(g.get('defpoint2', [0, 0, 0]))
-                dp3 = list(g.get('defpoint3', [0, 0, 0]))
-                g_before = {"defpoint": list(g.get('defpoint', dp2)), "defpoint2": dp2, "defpoint3": dp3, "angle": g.get('angle', 0), "text": g.get('text', '<>')}
-                g_after = dict(g_before)
-                dx = abs(dp3[0] - dp2[0])
-                dy = abs(dp3[1] - dp2[1])
-                if dy >= dx:
-                    g_after['defpoint3'] = [dp3[0], dp3[1] + delta, dp3[2]]
-                else:
-                    g_after['defpoint3'] = [dp3[0] + delta, dp3[1], dp3[2]]
-                ops.append(Operation(ref=e['ref'], action='replace_geometry', before=json.dumps(g_before), after=json.dumps(g_after), xyz=[], reason=f'Đổi kích thước {target_code} {old_str} -> {new_str} mm'))
-                break
+    scoped_dims = [e for e in entities if e.get('type') == 'DIMENSION' and is_linear_dim(e) and entity_matches_scope(e)]
+    if scoped_dims:
+        def dim_priority(e):
+            e_sheets = set(e.get('source_sheet_ids', [])) | {e.get('sheet_id'), e.get('parent_sheet_id')} - {None}
+            in_own = 0 if (own_detail_sheets and (e_sheets & own_detail_sheets)) else 1
+            m = e.get('scaled_measurement') or e.get('measurement', 0)
+            return (in_own, abs(m - old_val))
+        
+        scoped_dims.sort(key=dim_priority)
+        best_e = scoped_dims[0]
+        best_m = best_e.get('scaled_measurement') or best_e.get('measurement', 0)
+        if abs(best_m - old_val) < 0.2:
+            g = best_e.get('geometry', {})
+            dp2 = list(g.get('defpoint2', [0, 0, 0]))
+            dp3 = list(g.get('defpoint3', [0, 0, 0]))
+            dp = list(g.get('defpoint', dp2))
+            text_val = g.get('text') or '<>'
+            g_before = {"defpoint": dp, "defpoint2": dp2, "defpoint3": dp3, "angle": g.get('angle', 0), "text": text_val}
+            g_after = dict(g_before)
+            dx = abs(dp3[0] - dp2[0])
+            dy = abs(dp3[1] - dp2[1])
+            if dy >= dx:
+                g_after['defpoint3'] = [dp3[0], dp3[1] + delta, dp3[2]]
+            else:
+                g_after['defpoint3'] = [dp3[0] + delta, dp3[1], dp3[2]]
+            ops.append(Operation(ref=best_e['ref'], action='replace_geometry', before=json.dumps(g_before), after=json.dumps(g_after), xyz=[], reason=f'Đổi kích thước {target_code} {old_str} -> {new_str} mm'))
 
     # 4b. Match TEXT / MTEXT
     if not ops:
-        for e in entities:
-            if e.get('type') in ('TEXT', 'MTEXT'):
-                raw = e.get('raw_text', e.get('text', ''))
-                if f'{old_str}mm' in raw or f'{old_str} mm' in raw:
-                    after = raw.replace(f'{old_str}mm', f'{new_str}mm').replace(f'{old_str} mm', f'{new_str} mm')
+        scoped_texts = [e for e in entities if e.get('type') in ('TEXT', 'MTEXT') and entity_matches_scope(e)]
+        for e in scoped_texts:
+            raw = e.get('raw_text', e.get('text', ''))
+            if f'{old_str}mm' in raw or f'{old_str} mm' in raw:
+                after = raw.replace(f'{old_str}mm', f'{new_str}mm').replace(f'{old_str} mm', f'{new_str} mm')
+                ops.append(Operation(ref=e['ref'], action='replace_text', before=raw, after=after, xyz=[], reason=f'Đổi quy cách {target_code} {old_str} -> {new_str} mm'))
+                break
+            elif re.search(r'(?<![\d.])' + re.escape(old_str) + r'(?![\d.])', raw):
+                after = re.sub(r'(?<![\d.])' + re.escape(old_str) + r'(?![\d.])', new_str, raw)
+                if after != raw:
                     ops.append(Operation(ref=e['ref'], action='replace_text', before=raw, after=after, xyz=[], reason=f'Đổi quy cách {target_code} {old_str} -> {new_str} mm'))
                     break
-                elif re.search(r'(?<![\d.])' + re.escape(old_str) + r'(?![\d.])', raw):
-                    after = re.sub(r'(?<![\d.])' + re.escape(old_str) + r'(?![\d.])', new_str, raw)
-                    if after != raw:
-                        ops.append(Operation(ref=e['ref'], action='replace_text', before=raw, after=after, xyz=[], reason=f'Đổi quy cách {target_code} {old_str} -> {new_str} mm'))
-                        break
 
     # 4c. Match BOM Table cell
     if not ops:
         by_ref = {e['ref']: e for e in entities}
-        for e in entities:
+        scoped_tables = [e for e in entities if entity_matches_scope(e)]
+        for e in (scoped_tables if scoped_tables else entities):
             bom = e.get('bom', {})
             for r in bom.get('rows', []):
                 if r.get('part_code') == target_code:

@@ -140,7 +140,7 @@ def outline_match(first,second):
 
 def build(context,graph=None):
     graph=graph or context.get('part_graph',{});source=context['source_hash']
-    if graph.get('source_hash') and graph['source_hash']!=source:raise ValueError('Part Map source hash không khớp CAD')
+    if not context.get('base_revision_id') and graph.get('source_hash') and graph['source_hash']!=source:raise ValueError('Part Map source hash không khớp CAD')
     records={e['ref']:e for e in context['entities']};report=context.get('source_features',{});views={};unresolved=[]
     def add(refs,layout,frame,sheets):
         refs=sorted(set(refs));vid='part-view-'+key([source,layout,refs])

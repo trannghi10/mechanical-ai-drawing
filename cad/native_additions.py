@@ -4,6 +4,84 @@ from cad.geometry import snapshot,near
 from cad.dimensions import serialize
 
 
+def is_standalone_addition(operation):
+    if getattr(operation, 'action', None) != 'append_geometry' or getattr(operation, 'before', ''):
+        return False
+    try:
+        spec = json.loads(operation.after)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(spec, dict) and 'type' in spec and 'style_ref' not in spec
+
+
+def standalone_snapshot(entity):
+    kind = entity.dxftype()
+    if kind in ('TEXT', 'MTEXT'):
+        txt = entity.text if kind == 'MTEXT' else entity.dxf.text
+        return {'type': kind, 'text': txt, 'insert': [float(v) for v in entity.dxf.insert]}
+    return snapshot(entity)
+
+
+def add_standalone_entity(doc, after):
+    spec = json.loads(after) if isinstance(after, str) else dict(after)
+    kind = str(spec.get('type', '')).upper()
+    if kind not in ('LINE', 'CIRCLE', 'LWPOLYLINE', 'TEXT', 'MTEXT'):
+        raise ValueError('Chưa hỗ trợ thêm thực thể CAD loại: ' + kind)
+    req_layer = str(spec.get('layer') or '0')
+    layer = req_layer if req_layer in doc.layers else '0'
+    dxfattribs = {'layer': layer}
+    req_ltype = spec.get('linetype')
+    if req_ltype and req_ltype in doc.linetypes:
+        dxfattribs['linetype'] = req_ltype
+    layout = doc.modelspace()
+    g = spec.get('geometry') or {}
+
+    if kind == 'LINE':
+        start = g.get('start') or [0.0, 0.0, 0.0]
+        end = g.get('end') or [0.0, 0.0, 0.0]
+        if near(start, end):
+            end = [float(end[0]) + 1e-3, float(end[1]), float(end[2]) if len(end) > 2 else 0.0]
+        entity = layout.add_line(start, end, dxfattribs=dxfattribs)
+    elif kind == 'CIRCLE':
+        center = g.get('center') or [0.0, 0.0, 0.0]
+        radius = float(g.get('radius') or 1.0)
+        if radius <= 0 or not math.isfinite(radius):
+            raise ValueError('Bán kính CIRCLE mới phải lớn hơn 0')
+        entity = layout.add_circle(center, radius, dxfattribs=dxfattribs)
+    elif kind == 'LWPOLYLINE':
+        pts = g.get('points') or []
+        if len(pts) < 2:
+            raise ValueError('LWPOLYLINE mới cần ít nhất 2 điểm')
+        closed = bool(g.get('closed', False))
+        formatted = []
+        for p in pts:
+            row = [float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0, float(p[3]) if len(p) > 3 else 0.0, float(p[4]) if len(p) > 4 else 0.0]
+            formatted.append(tuple(row))
+        entity = layout.add_lwpolyline(formatted, format='xyseb', close=closed, dxfattribs=dxfattribs)
+    elif kind == 'TEXT':
+        pos = spec.get('position') or g.get('insert') or [0.0, 0.0, 0.0]
+        txt = str(spec.get('text') or '')
+        height = max(0.5, float(spec.get('height') or 3.5))
+        dxfattribs.update({'height': height, 'insert': pos})
+        entity = layout.add_text(txt, dxfattribs=dxfattribs)
+    else:  # MTEXT
+        pos = spec.get('position') or g.get('insert') or [0.0, 0.0, 0.0]
+        txt = str(spec.get('text') or '')
+        height = max(0.5, float(spec.get('height') or 3.2))
+        dxfattribs.update({'char_height': height, 'insert': pos})
+        entity = layout.add_mtext(txt, dxfattribs=dxfattribs)
+
+    return [dict(
+        handle=entity.dxf.handle,
+        type=kind,
+        standalone=True,
+        geometry=standalone_snapshot(entity),
+        layer=entity.dxf.layer,
+        owner=entity.dxf.owner,
+        raw=serialize(entity),
+    )]
+
+
 def add_lines(doc,frame,before,after,allowed_refs):
     if frame.dxftype()!='LWPOLYLINE' or not frame.closed or not near(snapshot(frame),json.loads(before)):
         raise ValueError('Thêm cạnh cần khung nguồn kín đã kiểm chứng')

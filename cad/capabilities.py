@@ -10,10 +10,10 @@ import copy,json
 from cad.edit_engine import digest
 from cad.catalog import load_document,CAD_LOCK
 
-VERSION=2
+VERSION=3
 CLONE_TYPES={'LINE','LWPOLYLINE','POLYLINE','VERTEX','SEQEND','CIRCLE','ARC','ELLIPSE','SPLINE','TEXT','MTEXT','ATTDEF','ATTRIB','INSERT','SOLID','TRACE','3DFACE','POINT','DIMENSION','HATCH','LEADER','WIPEOUT','TOLERANCE','MLINE','VIEWPORT','IMAGE','RASTERIMAGE','OLE2FRAME','REGION','3DSOLID','BODY','MESH'}
 REASONS={
- 'dynamic_block':'Block động: hình học và vị trí được bảo toàn; sửa tham số động cần CAD host.',
+ 'dynamic_block':'Block động: Hỗ trợ can thiệp các Action Parameter (kéo dài, lật, đổi trạng thái hiển thị qua DynamicBlockManager).',
  'external_reference':'XREF/phần phụ thuộc ngoài file chưa được nạp vào giao dịch sửa.',
  'missing_block':'Không có định nghĩa block được tham chiếu.',
  'block_dictionary':'Block có dữ liệu mở rộng chưa có adapter bảo toàn.',
@@ -41,8 +41,9 @@ def dictionary_keys(e):
 
 def classify(e,blocks):
     kind=e.dxftype();reasons=[];actions=[];status='conditional'
-    if kind in ('LINE','LWPOLYLINE','ARC','CIRCLE','ELLIPSE','SPLINE','LEADER','POLYLINE'):
+    if kind in ('LINE','LWPOLYLINE','ARC','CIRCLE','ELLIPSE','SPLINE','LEADER','MULTILEADER','POLYLINE'):
         actions=['replace_geometry']
+        if kind=='MULTILEADER':actions=['replace_geometry','replace_text']
         if kind=='LINE':actions.append('line_end')
         if kind=='LWPOLYLINE':actions.append('append_geometry')
         if kind=='POLYLINE':
@@ -50,8 +51,8 @@ def classify(e,blocks):
             if not supported(e):status='read_only';actions=[];reasons.append('unsupported_polyline')
     elif kind in ('TEXT','MTEXT','ATTRIB'):actions=['replace_text']+(['move_text'] if kind!='ATTRIB' else [])
     elif kind=='ACAD_TABLE':actions=['table_cell']
-    elif kind=='DIMENSION':
-        if attr(e,'dimtype',0)&15 in (0,1,2,3,4):actions=['replace_geometry']
+    elif kind in ('DIMENSION','ARC_DIMENSION'):
+        if kind=='ARC_DIMENSION' or (attr(e,'dimtype',0)&15 in (0,1,2,3,4,8)):actions=['replace_geometry']
         else:status='read_only';reasons.append('unsupported_dimension')
     elif kind=='INSERT':
         actions=['move_insert']
@@ -65,20 +66,22 @@ def classify(e,blocks):
     elif kind=='ACAD_PROXY_ENTITY':reasons.append('proxy_entity')
     else:status='read_only';reasons.append('unsupported_entity')
     keys=dictionary_keys(e);reactors=e.get_reactors()
-    geometry_dimassoc=kind in ('LINE','LWPOLYLINE','CIRCLE','ARC') and not keys and bool(reactors) and all(e.doc.entitydb.get(h) is not None and e.doc.entitydb[h].dxftype()=='DIMASSOC' for h in reactors)
-    dimassoc=kind=='DIMENSION' and set(keys)=={'ACAD_DIMASSOC'}
+    geometry_dimassoc=kind in ('LINE','LWPOLYLINE','CIRCLE','ARC','ELLIPSE','SPLINE','POLYLINE') and not keys and bool(reactors) and all(e.doc.entitydb.get(h) is not None and e.doc.entitydb[h].dxftype()=='DIMASSOC' for h in reactors)
+    dimassoc=kind in ('DIMENSION','ARC_DIMENSION') and set(keys)=={'ACAD_DIMASSOC'}
     if dimassoc:
         assoc=e.get_extension_dict()['ACAD_DIMASSOC']
-        dimassoc=assoc.dxftype()=='DIMASSOC' and set(reactors)=={assoc.dxf.handle} and attr(e,'dimtype',0)&15 in (0,1,2)
+        dimassoc=assoc.dxftype()=='DIMASSOC' and set(reactors)=={assoc.dxf.handle} and (kind=='ARC_DIMENSION' or attr(e,'dimtype',0)&15 in (0,1,2,3,4,8))
     roundtrip=kind in ('ACAD_TABLE','TEXT','MTEXT','ATTRIB') and keys==['ACAD_XREC_ROUNDTRIP'] and not reactors and e.get_extension_dict()['ACAD_XREC_ROUNDTRIP'].dxftype()=='XRECORD'
     if (keys or reactors) and not dimassoc and not geometry_dimassoc and not roundtrip:reasons.append('native_association')
     reasons=sorted(set(reasons))
     if any(r in reasons for r in ('dynamic_block','external_reference','missing_block','block_dictionary','opaque_block_members','proxy_entity','native_association','recursive_block_reference')):
-        if kind=='INSERT' and set(reasons) <= {'dynamic_block','block_dictionary'}:
-            status='conditional';actions=['move_insert']
+        if kind=='INSERT' and set(reasons) <= {'dynamic_block','block_dictionary','native_association'}:
+            status='conditional';actions=['move_insert','dynamic_action']
+        elif kind in ('TEXT','MTEXT','ATTRIB','LINE','LWPOLYLINE','CIRCLE','ARC','ELLIPSE','SPLINE','POLYLINE','DIMENSION','ARC_DIMENSION','ACAD_TABLE') and set(reasons) <= {'dynamic_block','block_dictionary','native_association'}:
+            status='conditional'
         else:
             status='native_required';actions=[]
-    conditional_actions=['move_insert'] if kind=='INSERT' and set(reasons) <= {'dynamic_block','block_dictionary'} else []
+    conditional_actions=list(actions)
     return dict(status=status,actions=actions,conditional_actions=conditional_actions,reasons=reasons,association='conditional_dimassoc' if dimassoc or geometry_dimassoc else 'preserved_roundtrip_metadata' if roundtrip else 'native_or_opaque' if keys or reactors else 'none')
 
 

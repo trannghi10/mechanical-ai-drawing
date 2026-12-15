@@ -108,8 +108,9 @@ def review_material_inputs(plan,impact,context):
 
 
 def stage_links(parts,sheets):
+    from cad.block_frames import extract_drawing_codes
     by_id={s['id']:s for s in sheets};result=[]
-    def products(sheet):return {plain(t) for t in sheet.get('texts',[]) if re.fullmatch(r'9\.\d+\.\d+',plain(t)) and plain(t) not in parts}
+    def products(sheet):return {c for c in extract_drawing_codes(sheet.get('texts',[])) if c not in parts}
     for sheet in sheets:
         texts=[plain(t) for t in sheet.get('texts',[])]
         # A stage sheet can contain a native BOM. Its known member codes do

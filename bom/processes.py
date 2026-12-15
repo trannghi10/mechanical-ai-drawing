@@ -5,31 +5,22 @@ from bom.reader import plain,normalized
 
 def process_tags(description):
     """Only recognized operations in parentheses are stages; sizes are not."""
-    aliases=[('cut_laser','Cắt laser',r'cat\s+la[sz]er'),
-             ('welding','Hàn gò',r'han(?:\s+go|\s+laser)?'),
-             ('bending','Chấn/uốn',r'(?:chan|uon)(?:\s+gap)?'),
-             ('machining','Gia công',r'(?:gia cong|tien|phay|khoan(?:\s+la)?|la|chat)'),
-             ('grinding','Nhám',r'(?:nham(?:\s+ban cat|\s+tay)?|bui nhui(?:\s+ban cat)?)'),
-             ('painting','Sơn',r'(?:son(?:\s+[\w ."/-]+)?|std(?:\s+den|\s+tinh dien)?)'),
-             ('plating','Xi/mạ',r'(?:xi|ma)(?:\s+den|\s+\d+\s+mau)?'),
-             ('assembly','Lắp ráp',r'lap\s+rap'),
-             ('purchasing','Mua hàng',r'mua\s+hang')]
+    aliases=[('cut_laser','Cắt laser',r'\bcat\s+la[sz]er\b'),
+             ('welding','Hàn gò',r'\bhan(?:\s+(?:go|laser|tig|co2))?\b'),
+             ('bending','Chấn/uốn',r'\b(?:chan|uon|bao\s+chan)(?:\s+gap)?\b'),
+             ('machining','Gia công',r'\b(?:gia\s+cong|tien|phay|khoan(?:\s+la)?|la|chat|taro)\b'),
+             ('grinding','Nhám',r'\b(?:nham(?:\s+(?:ban\s+cat|tay|tru))?|bui\s+nhui(?:\s+ban\s+cat)?|rung\s+da)\b'),
+             ('painting','Sơn',r'\b(?:son(?:\s+[\w ."/-]+)?|std(?:\s+den|\s+tinh\s+dien)?)\b'),
+             ('plating','Xi/mạ',r'\b(?:xi|ma)(?:\s+den|\s+\d+\s+mau)?\b'),
+             ('assembly','Lắp ráp',r'\blap\s+rap\b'),
+             ('purchasing','Mua hàng',r'\bmua\s+hang\b')]
     result=[]
     for match in re.finditer(r'\(([^()]*)\)',plain(description)):
         value=normalized(match.group(1))
-        # These are explicit compound operations in source manufacturing
-        # descriptions, not a new equivalence between their part codes.
-        composite=re.fullmatch(r'cat\s+la[sz]er(?:\s+(nham|uon\s+cat))',value)
-        if composite:
-            stages=[('cut_laser','Cắt laser')]+([('grinding','Nhám')] if composite.group(1)=='nham'
-                    else [('bending','Chấn/uốn')])
-            for key,label in stages:
-                if not any(t['id']==key for t in result):result.append(dict(id=key,label=label,source_text=match.group(0)))
-            continue
         for key,label,pattern in aliases:
-            if re.fullmatch(pattern,value):
-                if not any(t['id']==key for t in result):result.append(dict(id=key,label=label,source_text=match.group(0)))
-                break
+            if re.search(pattern,value):
+                if not any(t['id']==key for t in result):
+                    result.append(dict(id=key,label=label,source_text=match.group(0)))
     return result
 
 

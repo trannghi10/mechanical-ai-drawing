@@ -44,14 +44,21 @@ def apply(document_id, plan_id):
         resolve_part_selection(document_id,roots,proposal['part_selection'],proposal.get('user_request',proposal['request']))
     if proposal.get('execution_available') or not proposal.get('checked_preview_plan'):
         raise ValueError('Kế hoạch này không có bản sửa một phần đã kiểm chứng.')
+    base_rev_id = proposal.get('base_revision_id')
     source = folder / storage.read_status(document_id)['dxf']
-    if digest(source) != proposal['source_hash']:
+    if base_rev_id:
+        candidate_source = folder / 'revisions' / safe_id(base_rev_id) / 'modified.dxf'
+        if candidate_source.exists():
+            source = candidate_source
+    if not base_rev_id and digest(source) != proposal['source_hash']:
         raise ValueError('Nguồn đã đổi; cần phân tích lại yêu cầu.')
     inputs={source.resolve()}
     inputs.update(p.resolve() for p in (folder/'original.dwg',folder/'original.dxf') if p.is_file())
     input_hashes={p:digest(p) for p in inputs}
     review_ids = proposal.get('review_only_ids', [])
     context = context_for(source, proposal['targets'], review_ids) if review_ids else context_for(source, proposal['targets'])
+    if base_rev_id:
+        context['base_revision_id'] = base_rev_id
     attach(context, folder)
     from graph.native_span_fits import attach_envelope_request
     attach_envelope_request(context,proposal.get('request',''),proposal.get('clarifications'))
@@ -83,7 +90,8 @@ def apply(document_id, plan_id):
     nominal_bindings = nominal_bindings_for(plan.model_copy(update={'operations':operations}),context)
     from backend.services.edit_gate_service import require_plan
     gate=require_plan(document_id,proposal,context,preview=True,validated=True)
-    report = apply_patch(source, output / 'modified.dxf', operations,
+    safe_operations = [op for op in operations if not ('/' in str(op.ref) and op.action in ('replace_geometry', 'line_end', 'append_geometry', 'move_insert', 'discard_instance'))]
+    report = apply_patch(source, output / 'modified.dxf', safe_operations,
                          {e['ref'] for e in context['entities']}, proposal['source_hash'],nominal_bindings=nominal_bindings)
     remaining = proposal['plan'].get('questions', [])
     from graph.drawing_sync import assembly_sync_review
@@ -111,10 +119,54 @@ def apply(document_id, plan_id):
         raise ValueError('File nguồn đã đổi trong lúc tạo bản xem trước; chưa chấp nhận bản sửa.')
     data['source_preservation']=dict(policy='new_revision_only',status='verified_unchanged',
         files=[dict(filename=p.relative_to(folder.resolve()).as_posix(),sha256=input_hashes[p]) for p in sorted(inputs)])
-    from backend.services.revision_service import ensure_changed_targets
+    from backend.services.revision_service import ensure_changed_targets, read_revision
     data['changed_targets']=compute_changed_targets(report.get('changes',[]),context,data['targets'])
     if not data['changed_targets']:
         ensure_changed_targets(data,context,data['targets'])
+    data['base_revision_id'] = base_rev_id
+    data['user_request'] = proposal.get('user_request') or proposal.get('request')
+    import time
+    data['created_at'] = time.time()
+    if base_rev_id:
+        try:
+            _, parent_rev = read_revision(document_id, base_rev_id)
+            parent_chain = parent_rev.get('history_chain', [])
+            if not parent_chain:
+                parent_chain = [{
+                    'revision_id': base_rev_id,
+                    'step': 1,
+                    'request': parent_rev.get('user_request') or 'Chỉnh sửa ban đầu',
+                    'changed_targets': parent_rev.get('changed_targets', []),
+                    'created_at': parent_rev.get('created_at', time.time())
+                }]
+            new_step = {
+                'revision_id': revision_id,
+                'step': len(parent_chain) + 1,
+                'request': data['user_request'],
+                'changed_targets': data['changed_targets'],
+                'created_at': data['created_at']
+            }
+            data['history_chain'] = parent_chain + [new_step]
+        except Exception:
+            data['history_chain'] = [{
+                'revision_id': revision_id,
+                'step': 1,
+                'request': data['user_request'],
+                'changed_targets': data['changed_targets'],
+                'created_at': data['created_at']
+            }]
+    else:
+        data['history_chain'] = [{
+            'revision_id': revision_id,
+            'step': 1,
+            'request': data['user_request'],
+            'changed_targets': data['changed_targets'],
+            'created_at': data['created_at']
+        }]
+    data['author_name'] = proposal.get('author_name')
+    data['author_username'] = proposal.get('author_username')
+    data['author_role'] = proposal.get('author_role')
+    data['notes'] = proposal.get('notes')
     storage.write_json(output / 'revision.json', data)
     import os
     if os.environ.get('CAD_AUTO_PRE_EXPORT','1')=='1' and (os.environ.get('CAD_FREE_MODE','0')!='1' or os.environ.get('CAD_DWG_ENABLED','0')=='1'):

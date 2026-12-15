@@ -9,8 +9,9 @@ from bom.reader import normalized,plain,part_number_key
 
 def numbered_series(sheet):
     """Explicit title-block page series, never adjacency or product alone."""
+    from cad.block_frames import extract_drawing_codes
     texts=[plain(t) for t in sheet.get('texts',[])]
-    products={t for t in texts if re.fullmatch(r'9\.\d+\.\d+',t)}
+    products=set(extract_drawing_codes(texts))
     if sheet.get('product_code'):products.add(str(sheet['product_code']).strip())
     titles={normalized(t) for t in texts if len(t)>25 and re.search(r'\d+(?:[.,]\d+)?\s*[x×]\s*\d+',t)}
     purposes={normalized(t) for t in texts if re.fullmatch(r'ban ve [\w ]+',normalized(t))}
@@ -22,11 +23,12 @@ def numbered_series(sheet):
 
 
 def continuation_links(tables,sheets,table_sheets):
+    from cad.block_frames import extract_drawing_codes
     verified={t['ref']:t for t in tables if t.get('bom',{}).get('status')=='verified_template'}
     def signature(sheet):
         texts=[plain(t) for t in sheet.get('texts',[])]
         if not any(normalized(t)=='ban ve bang ke' for t in texts):return None
-        products={t for t in texts if re.fullmatch(r'9\.\d+\.\d+',t)}
+        products=set(extract_drawing_codes(texts))
         titles={normalized(t) for t in texts if len(t)>25 and re.search(r'\d+(?:\.\d+)?\s*[x×]\s*\d+',t)}
         return (next(iter(products)),next(iter(titles))) if len(products)==len(titles)==1 else None
     groups={}

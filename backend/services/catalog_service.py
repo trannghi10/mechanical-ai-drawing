@@ -22,16 +22,30 @@ LOG = logging.getLogger(__name__)
 
 
 def folder(document_id):
-    if len(document_id) != 32 or any(c not in '0123456789abcdef' for c in document_id):
+    if not document_id or '/' in document_id or '\\' in document_id or '..' in document_id:
         raise FileNotFoundError('Document không tồn tại')
     path = ROOT / document_id
-    if not path.exists():
-        raise FileNotFoundError('Document không tồn tại')
-    return path
+    if path.exists() and path.is_dir():
+        return path
+    # Backward compatibility: check if document_id is an old UUID or filename stored in status.json
+    for p in ROOT.iterdir():
+        if p.is_dir():
+            sf = p / 'status.json'
+            if sf.is_file():
+                try:
+                    st = json.loads(sf.read_text(encoding='utf-8'))
+                    if (st.get('legacy_id') == document_id or 
+                        st.get('id') == document_id or 
+                        st.get('filename') == document_id or
+                        Path(st.get('filename', '')).stem == document_id):
+                        return p
+                except Exception:
+                    pass
+    raise FileNotFoundError(f'Document không tồn tại: {document_id}')
 
 
 def write_json(path, data):
-    from backend.services.account_service import ACTOR
+    from backend.services.job_context import ACTOR
     actor=ACTOR.get()
     with LOCK:
         tracked=isinstance(data,dict) and (path.name in ('status.json','revision.json','relationship-history.json') or
@@ -74,12 +88,60 @@ def write_json(path, data):
         LOG.warning('Database metadata index failed; local receipt retained for reindex.')
 
 
+def _recover_interrupted_status(document_id, document_folder, result):
+    """Auto-heal documents whose previous processing was interrupted by server reload/shutdown."""
+    st = result.get('status')
+    err = str(result.get('error') or '')
+    is_shutdown_err = 'interpreter shutdown' in err.lower() or 'cannot schedule new futures' in err.lower() or 'khởi động lại' in err.lower()
+    with TASK_LOCK:
+        active_task = PROCESS_TASKS.get(document_id)
+        is_running = active_task is not None and not active_task.done()
+
+    if is_running:
+        return result
+
+    should_recover = (st == 'failed' and is_shutdown_err) or (st in ('queued', 'reading'))
+    if not should_recover:
+        return result
+
+    dxf_rel = result.get('dxf')
+    dxf_path = (document_folder / dxf_rel) if dxf_rel else (document_folder / 'converted' / 'original.dxf')
+    cat_file = document_folder / 'catalog.json'
+
+    if dxf_path.is_file() and dxf_path.stat().st_size > 0 and cat_file.is_file() and cat_file.stat().st_size > 0:
+        try:
+            cat_data = json.loads(cat_file.read_text(encoding='utf-8'))
+            result['status'] = 'ready'
+            result['dxf'] = str(dxf_path.relative_to(document_folder))
+            result['count'] = len(cat_data.get('items', []))
+            result.pop('error', None)
+            with LOCK:
+                UPLOAD_FAILURES.pop(str(document_folder.resolve()), None)
+                UPLOAD_FAILURES.pop(document_id, None)
+            write_json(document_folder / 'status.json', result)
+            return result
+        except Exception:
+            pass
+
+    source = next((p for p in (document_folder / 'original.dwg', document_folder / 'original.dxf') if p.is_file()), None)
+    if source is not None and st == 'failed' and is_shutdown_err:
+        result.update(status='queued', message='Đang tự động khôi phục xử lý file CAD bị gián đoạn.')
+        result.pop('error', None)
+        with LOCK:
+            UPLOAD_FAILURES.pop(str(document_folder.resolve()), None)
+            UPLOAD_FAILURES.pop(document_id, None)
+        write_json(document_folder / 'status.json', result)
+        queue_process(document_id, source)
+    return result
+
+
 def read_status(document_id):
     document_folder=folder(document_id)
     result=json.loads((document_folder / 'status.json').read_text(encoding='utf-8'))
     with LOCK:failure=UPLOAD_FAILURES.get(str(document_folder.resolve()))
-    if failure:result.update(status='failed',error=failure)
-    return result
+    if failure and result.get('status') != 'ready':
+        result.update(status='failed',error=failure)
+    return _recover_interrupted_status(document_id, document_folder, result)
 
 
 def _upload_finished(document_id,document_folder,task):
@@ -119,7 +181,7 @@ def list_documents(include_auxiliary=False,current=''):
     results = []
     if ROOT.exists():
         for d in sorted(ROOT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if d.is_dir() and len(d.name) == 32 and (d / 'status.json').exists():
+            if d.is_dir() and (d / 'status.json').exists():
                 try:
                     st = json.loads((d / 'status.json').read_text(encoding='utf-8'))
                     st['id'] = st.get('id') or d.name
@@ -165,6 +227,49 @@ def list_documents(include_auxiliary=False,current=''):
     return {'items':visible,'hidden_count':len(results)-len(visible),'total_uploads':len(results)}
 
 
+def load_fresh_sheets(document_id, source=None, fingerprint=None):
+    """Return discovered sheets for a document, automatically refreshing stale SHEET_VERSION caches."""
+    from cad.sheets import discover_sheets, SHEET_VERSION
+    from cad.catalog import CAD_LOCK
+    from cad.edit_engine import digest
+
+    path = folder(document_id)
+    sheets_file = path / 'sheets-v3.json'
+    if sheets_file.is_file():
+        try:
+            data = json.loads(sheets_file.read_text(encoding='utf-8'))
+            if data.get('version') == SHEET_VERSION and isinstance(data.get('items'), list):
+                return data['items']
+        except Exception:
+            pass
+    if source is None:
+        status = read_status(document_id)
+        if not status.get('dxf'):
+            return []
+        source = path / status['dxf']
+    source = Path(source)
+    if not source.is_file():
+        return []
+    with CAD_LOCK:
+        if sheets_file.is_file():
+            try:
+                data = json.loads(sheets_file.read_text(encoding='utf-8'))
+                if data.get('version') == SHEET_VERSION and isinstance(data.get('items'), list):
+                    return data['items']
+            except Exception:
+                pass
+        sheet_items = discover_sheets(source)
+        write_json(
+            sheets_file,
+            {
+                'items': sheet_items,
+                'version': SHEET_VERSION,
+                'source_hash': fingerprint or digest(source),
+            },
+        )
+        return sheet_items
+
+
 def create_document(filename, stream, *, read_backend_override=None):
     from backend.services.aps_client import read_backend,Settings
     backend=read_backend_override or read_backend()
@@ -173,27 +278,45 @@ def create_document(filename, stream, *, read_backend_override=None):
     if backend=='autocad':
         from backend.services.autocad_host import ready
         ready()
+    from backend.services.raster_cad_service import is_raster_file, convert_scanned_file_to_dxf
     suffix = Path(filename).suffix.lower()
-    if suffix not in ('.dwg', '.dxf'):
-        raise ValueError('Chỉ nhận DWG hoặc DXF')
-    document_id = uuid.uuid4().hex
-    path = ROOT / document_id
-    path.mkdir()
-    source = path / ('original' + suffix)
-    size = 0
-    try:
-        with source.open('wb') as target:
-            while chunk := stream.read(1024 * 1024):
-                size += len(chunk)
-                if size > 200 * 1024 * 1024:
-                    raise ValueError('File vượt giới hạn 200 MB')
-                target.write(chunk)
-        if not size:
-            raise ValueError('File rỗng')
-    except Exception:
-        source.unlink(missing_ok=True)
-        path.rmdir()
-        raise
+    is_raster = is_raster_file(filename)
+    if suffix not in ('.dwg', '.dxf') and not is_raster:
+        raise ValueError('Chỉ nhận DWG, DXF, ảnh scan (PNG, JPG, BMP) hoặc PDF scan')
+    from backend.services.drawing_storage_service import sanitize_filename
+    clean_stem = sanitize_filename(Path(filename).stem, max_len=60)
+    candidate_id = clean_stem or uuid.uuid4().hex
+    path = ROOT / candidate_id
+    if path.exists():
+        candidate_id = f"{clean_stem}_{uuid.uuid4().hex[:6]}"
+        path = ROOT / candidate_id
+    document_id = candidate_id
+    path.mkdir(parents=True, exist_ok=True)
+
+    if is_raster:
+        source = path / 'original.dxf'
+        try:
+            convert_scanned_file_to_dxf(filename, stream, source)
+        except Exception as e:
+            source.unlink(missing_ok=True)
+            path.rmdir()
+            raise ValueError(f"Không thể xử lý bản vẽ scan/ảnh: {e}")
+    else:
+        source = path / ('original' + suffix)
+        size = 0
+        try:
+            with source.open('wb') as target:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > 200 * 1024 * 1024:
+                        raise ValueError('File vượt giới hạn 200 MB')
+                    target.write(chunk)
+            if not size:
+                raise ValueError('File rỗng')
+        except Exception:
+            source.unlink(missing_ok=True)
+            path.rmdir()
+            raise
     write_json(path / 'status.json', dict(id=document_id, filename=Path(filename).name, status='queued',read_backend=backend))
     queue_process(document_id,source)
     return read_status(document_id)
@@ -229,7 +352,7 @@ def resume_native_import(document_id):
         task=PROCESS_TASKS.get(document_id)
         if task is None or task.done():
             status.update(status='queued',message='Đang tiếp tục tác vụ đọc AutoCAD local đã lưu.' if provider=='autocad' else 'Đang tiếp tục tác vụ đọc APS đã lưu.')
-            status.pop('error',None);UPLOAD_FAILURES.pop(document_id,None)
+            status.pop('error',None);UPLOAD_FAILURES.pop(document_id,None);UPLOAD_FAILURES.pop(str(path.resolve()),None)
             write_json(path/'status.json',status)
             queue_process(document_id,source)
     return read_status(document_id)
@@ -237,7 +360,7 @@ def resume_native_import(document_id):
 
 def process(document_id, source):
     path = source.parent
-    status = read_status(document_id)
+    status = json.loads((path / 'status.json').read_text(encoding='utf-8'))
     try:
         status['status'] = 'reading'
         write_json(path / 'status.json', status)
@@ -256,23 +379,18 @@ def process(document_id, source):
                 status.update(read_backend=backend,native_import_job_id=job_id,native_dxf_hash=digest(source))
                 native_ok = True
             except Exception as native_err:
-                if source.suffix == '.dwg':
+                if source.suffix.lower() == '.dwg':
                     LOG.warning('Native backend %s failed (%s); falling back to ODA converter', backend, native_err)
                 else:
                     raise
-        if not native_ok and source.suffix == '.dwg':
+        if not native_ok and source.suffix.lower() == '.dwg':
             if os.environ.get('CAD_FREE_MODE','0')=='1' and os.environ.get('CAD_DWG_ENABLED','0')!='1':
                 raise ValueError('Chế độ miễn phí nhận DXF. Hãy xuất DXF từ phần mềm CAD của bạn rồi tải lên; DWG đã chuyển trước đó vẫn xem được.')
-            converter = (os.environ.get('ODA_CONVERTER') or '').strip('\'"')
-            if not converter or not Path(converter).is_file():
-                candidates = list(Path('C:/Program Files/ODA').glob('ODAFileConverter */ODAFileConverter.exe'))
-                converter = str(sorted(candidates)[-1]) if candidates else None
-            if not converter or not Path(converter).is_file():
-                raise ValueError('Cần cấu hình ODA_CONVERTER tới ODAFileConverter.exe')
+            from cad.converter import converter_path, DWGConverter
+            c_path = converter_path()
             output = path / 'converted'
             output.mkdir(exist_ok=True)
-            result = subprocess.run([converter, str(path), str(output), 'ACAD2018', 'DXF', '0', '1', '*.dwg'],
-                                    capture_output=True, timeout=180, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            DWGConverter(c_path).convert_dwg_to_dxf(str(path), str(output))
             if (output / 'original.dxf').is_file():
                 source = output / 'original.dxf'
             else:
@@ -281,18 +399,32 @@ def process(document_id, source):
                     source = dxf_candidate
                 else:
                     raise ValueError('Chuyển đổi DWG không tạo ra file DXF')
+        if source.suffix.lower() == '.dxf':
+            # Kích thước "giả" (khối nét + chữ, file xuất từ phần mềm khác) -> dựng lại kích thước thật để sửa được
+            try:
+                from backend.services.pseudo_dimension_service import normalize_source
+                normalize_source(path, source)
+            except Exception as norm_err:
+                LOG.warning('Pseudo-dimension normalisation skipped: %s', norm_err)
+        from cad.catalog import discover
         catalog = discover(source)
         write_json(path / 'catalog.json', catalog)
         try:
-            from cad.sheets import discover_sheets, SHEET_VERSION
-            from cad.catalog import CAD_LOCK
-            from cad.edit_engine import digest
-            with CAD_LOCK:
-                sheet_items = discover_sheets(source)
-            write_json(path / 'sheets-v3.json', {'items': sheet_items, 'version': SHEET_VERSION, 'source_hash': digest(source)})
+            load_fresh_sheets(document_id, source=source)
         except Exception as sheet_err:
             LOG.warning('Sheet pre-cache deferred: %s', sheet_err)
+        try:
+            from backend.services.exclusion_service import exclusions
+            exclusions(document_id, catalog['items'])
+        except Exception as ex_err:
+            LOG.warning('Exclusion pre-cache deferred: %s', ex_err)
+        try:
+            from backend.services.part_graph_service import document_graph
+            document_graph(document_id)
+        except Exception as pg_err:
+            LOG.warning('Part graph pre-cache deferred: %s', pg_err)
         status.update(status='ready', dxf=str(source.relative_to(path)), count=len(catalog['items']))
+        status.pop('error', None)
         write_json(path / 'status.json', status)
 
         def _calc_capabilities():
@@ -300,22 +432,32 @@ def process(document_id, source):
                 from cad.capabilities import report as capability_report
                 capabilities = capability_report(source)
                 write_json(path / 'cad-capabilities-v1.json', capabilities)
-                cur = read_status(document_id)
+                cur = json.loads((path / 'status.json').read_text(encoding='utf-8'))
                 cur['capability_status'] = 'ready'
                 write_json(path / 'status.json', cur)
             except Exception as error:
-                cur = read_status(document_id)
-                cur.update(capability_status='failed', capability_error=str(error))
-                write_json(path / 'status.json', cur)
+                try:
+                    cur = json.loads((path / 'status.json').read_text(encoding='utf-8'))
+                    cur.update(capability_status='failed', capability_error=str(error))
+                    write_json(path / 'status.json', cur)
+                except Exception:
+                    pass
             try:
                 from backend.services import document_atlas_service as atlas
                 atlas.submit(document_id)
             except Exception as atlas_err:
                 LOG.warning('Atlas pre-warm deferred: %s', atlas_err)
 
-        POOL.submit(_calc_capabilities)
+        try:
+            from backend.services.job_context import submit as safe_submit
+            safe_submit(POOL, _calc_capabilities)
+        except Exception as cap_sched_err:
+            LOG.warning('Capability background pre-warm skipped: %s', cap_sched_err)
         return
     except Exception as error:
+        if status.get('status') == 'ready':
+            LOG.warning('Post-ready optional step failed for %s: %s', document_id, error)
+            return
         status.update(status='failed', error=str(error))
     write_json(path / 'status.json', status)
 
@@ -343,3 +485,60 @@ def catalog(document_id):
             item['read_status']='preview_available'
             item['warning']='Bấm Đọc dữ liệu CAD để kiểm tra ô native, tiêu đề cột và các dòng vật tư trong bảng này.'
     return result
+
+
+def sort_sheets_hierarchically(sheets: list[dict], filename: str = '') -> list[dict]:
+    """Sorts sheets by engineering hierarchy so the master product drawing is first,
+    followed by major subassemblies, component details, and workshop stage sheets."""
+    if not sheets:
+        return []
+    import re
+    from bom.reader import normalized
+
+    codes = re.findall(r'\b\d+\.\d+\.\d+\b', filename or '')
+    doc_code = codes[0] if codes else ''
+    token_m = re.search(r'\(([^)]+)\)', filename or '')
+    name_token = normalized(token_m.group(1)) if token_m else ''
+
+    def score_sheet(s):
+        name = normalized(s.get('name', ''))
+        title = normalized(s.get('title', ''))
+        texts = ' '.join(normalized(t) for t in s.get('texts', []))
+        all_text = f'{name} {title} {texts}'
+        score = 0
+        if doc_code:
+            if doc_code in name:
+                score += 1500
+            elif doc_code in all_text:
+                score += 1000
+        if name_token and len(name_token) >= 3:
+            if name_token in name:
+                score += 700
+            elif name_token in all_text:
+                score += 400
+        if 'bang ke' in texts or 'bảng kê' in texts or len(s.get('bom', [])) > 0:
+            score += 800
+        if '01/01' in name or '01/01' in title or '01/01' in texts:
+            score += 300
+        if any(k in name for k in ('khung xe day', 'xe day', 'cart', 'san pham', 'tong the', 'khung ban', 'ban ve tong the')):
+            score += 400
+        stage_kws = ('to nham tay', 'to nham', 'to phoi', 'to han', 'to khoang', 'to son', 'to cat', 'ban ve to', 'khoan')
+        if any(k in name for k in stage_kws) or any(k in texts for k in ('to nham tay', 'to phoi', 'to khoang', 'to han')):
+            score -= 600
+        cum_m = re.search(r'cum\s*(\d+)', name)
+        if cum_m:
+            score += 100 + int(cum_m.group(1)) * 5
+        elif 'cum' in name or 'khung hop' in name:
+            score += 80
+        return score
+
+    indexed_sheets = list(enumerate(sheets))
+    indexed_sheets.sort(key=lambda pair: (-score_sheet(pair[1]), pair[0]))
+    result = []
+    for rank, (orig_idx, sheet) in enumerate(indexed_sheets):
+        s_copy = dict(sheet)
+        if rank == 0:
+            s_copy['is_master'] = True
+        result.append(s_copy)
+    return result
+

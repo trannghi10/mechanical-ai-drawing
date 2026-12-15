@@ -8,7 +8,7 @@ from bom.reader import read_bom
 from graph.part_graph import build_part_graph
 from backend.services import catalog_service as storage
 
-GRAPH_VERSION=35
+GRAPH_VERSION=40
 
 
 def bind_row_members(rows,nodes,continuations=None):
@@ -90,8 +90,11 @@ def _document_graph(document_id):
     if status['status']!='ready':raise ValueError('File chưa đọc xong')
     source=path/status['dxf'];fingerprint=digest(source)
     sheets_file=path/'sheets-v3.json';excluded_file=path/'exclusions-v1.json'
-    if not sheets_file.exists() or not excluded_file.exists():raise ValueError('Cần đọc danh mục và nhận diện khung trước')
-    sheets=json.loads(sheets_file.read_text(encoding='utf-8'))['items']
+    sheets = storage.load_fresh_sheets(document_id, source=source, fingerprint=fingerprint)
+    if not excluded_file.exists():
+        from backend.services.exclusion_service import exclusions
+        cat = storage.catalog(document_id)
+        exclusions(document_id, cat.get('items', []))
     excluded=set(json.loads(excluded_file.read_text(encoding='utf-8'))['ids'])
     # Invalidate also if the active sheet/exclusion cache changes.
     detection_hash=digest(sheets_file)+digest(excluded_file)

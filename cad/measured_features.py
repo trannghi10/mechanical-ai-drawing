@@ -36,32 +36,38 @@ def candidates(records):
             r=rectangle([[p[0],p[1],g['elevation']] for p in g['points']])
             if r:result.append(dict(r,refs=[e['ref']]))
         elif e['type']=='LINE' and g:lines.append(e)
-    # Only isolated four-edge cycles are accepted. A branched grid is not a
-    # rectangle component, even if four of its lines happen to form a box.
-    graph=nx.Graph();segments={}
-    def key(p):return tuple(round(v,5) for v in p)
+    # Only isolated four-edge cycles are accepted. Group lines by sheet/layout
+    # to avoid O(N^2) combinatorial graph explosion across multi-sheet DWGs.
+    sheet_lines = defaultdict(list)
     for e in lines:
-        g=e['geometry'];a,b=key(g['start']),key(g['end'])
-        if a==b:continue
-        k=tuple(sorted((a,b)));segments.setdefault(k,[]).append(e)
-        graph.add_edge(a,b)
-    for component in nx.connected_components(graph):
-        if len(component)!=4 or any(graph.degree(p)!=2 for p in component):continue
-        start=min(component);order=[start];previous=None;current=start
-        while len(order)<4:
-            nxt=next((p for p in sorted(graph.neighbors(current)) if p!=previous and p not in order),None)
-            if nxt is None:break
-            order.append(nxt);previous,current=current,nxt
-        if len(order)!=4 or not graph.has_edge(order[-1],order[0]):continue
-        refs=[];points=[]
-        for a,b in zip(order,order[1:]+order[:1]):
-            matches=segments[tuple(sorted((a,b)))]
-            if len(matches)!=1:break
-            e=matches[0];refs.append(e['ref']);g=e['geometry']
-            points.append(g['start'] if key(g['start'])==a else g['end'])
-        else:
-            r=rectangle(points)
-            if r:result.append(dict(r,refs=refs))
+        s_key = (e.get('layout'), tuple(sorted(str(x) for x in e.get('source_sheet_ids', []))))
+        sheet_lines[s_key].append(e)
+
+    def key(p):return tuple(round(v,5) for v in p)
+    for slist in sheet_lines.values():
+        graph=nx.Graph();segments={}
+        for e in slist:
+            g=e['geometry'];a,b=key(g['start']),key(g['end'])
+            if a==b:continue
+            k=tuple(sorted((a,b)));segments.setdefault(k,[]).append(e)
+            graph.add_edge(a,b)
+        for component in nx.connected_components(graph):
+            if len(component)!=4 or any(graph.degree(p)!=2 for p in component):continue
+            start=min(component);order=[start];previous=None;current=start
+            while len(order)<4:
+                nxt=next((p for p in sorted(graph.neighbors(current)) if p!=previous and p not in order),None)
+                if nxt is None:break
+                order.append(nxt);previous,current=current,nxt
+            if len(order)!=4 or not graph.has_edge(order[-1],order[0]):continue
+            refs=[];points=[]
+            for a,b in zip(order,order[1:]+order[:1]):
+                matches=segments[tuple(sorted((a,b)))]
+                if len(matches)!=1:break
+                e=matches[0];refs.append(e['ref']);g=e['geometry']
+                points.append(g['start'] if key(g['start'])==a else g['end'])
+            else:
+                r=rectangle(points)
+                if r:result.append(dict(r,refs=refs))
     return result
 
 
@@ -133,7 +139,7 @@ def leader_profiles(context,graph,profiles,features):
     from cad.row_groups import identity_groups
     groups=identity_groups(graph.get('drawing_rows',{}))
     if not groups:return []
-    if graph.get('source_hash') and graph['source_hash']!=context.get('source_hash'):
+    if not context.get('base_revision_id') and graph.get('source_hash') and graph['source_hash']!=context.get('source_hash'):
         raise ValueError('Leader index and CAD must have the same source hash')
     records={e['ref']:e for e in context['entities']};world_by={}
     from bom.continuations import scoped_table_sheets
@@ -330,6 +336,10 @@ def index(context,graph=None):
     for n in (graph or {}).get('nodes',[]):
         for sid in n.get('detail_sheets',[]):
             if sid not in assembly_sheets:owners[sid].add(n['code'])
+    for a in (graph or {}).get('assembly_structure',{}).get('assemblies',[]):
+        if a.get('owner_code'):
+            for sid in a.get('scope_ids',[]):
+                owners[sid].add(a['owner_code'])
     groups=defaultdict(list)
     for e in records:
         if e.get('geometry') and not e.get('review_only'):
@@ -426,4 +436,4 @@ def model_view(report,visible_refs):
         selected.append({k:v for k,v in feature.items() if k not in ('points',)})
     return dict(version=report.get('version',1),features=selected,total_features=len(report.get('features',[])),
                 leader_profile_bindings=[b for b in report.get('leader_profile_bindings',[]) if visible.intersection(b['evidence_refs'])],
-                ambiguous_dimension_count=len(report.get('ambiguous_dimensions',[])),policy=report['policy'])
+                ambiguous_dimension_count=len(report.get('ambiguous_dimensions',[])),policy=report.get('policy',''))

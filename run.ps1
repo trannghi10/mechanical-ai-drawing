@@ -20,5 +20,5 @@ $py311 = Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\python.exe"
 if (Test-Path $py311) { $pythonCmd = $py311 }
 
 Start-Process "http://127.0.0.1:8765/"
-& $pythonCmd -m uvicorn backend.main:app --host 0.0.0.0 --port 8765 --proxy-headers --forwarded-allow-ips=*
+& $pythonCmd -m uvicorn backend.main:app --host 0.0.0.0 --port 8765 --reload --proxy-headers --forwarded-allow-ips=*
 

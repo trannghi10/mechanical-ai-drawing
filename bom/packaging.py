@@ -25,8 +25,9 @@ def carton_height_text(raw,before,after):
 
 
 def groups(parts,sheets,table_sheets):
+    from cad.block_frames import extract_drawing_codes
     by={s['id']:s for s in sheets}
-    products={s['id']:{plain(t) for t in s.get('texts',[]) if re.fullmatch(r'9\.\d+\.\d+',plain(t)) and plain(t) not in parts} for s in sheets}
+    products={s['id']:{c for c in extract_drawing_codes(s.get('texts',[])) if c not in parts} for s in sheets}
     packing={s['id'] for s in sheets if any(re.fullmatch(r'(?:ban ve\s+)?dong goi',normalized(t)) for t in s.get('texts',[]))}
     result=[]
     for product in sorted({p for sid in packing for p in products[sid] if len(products[sid])==1}):

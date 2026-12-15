@@ -12,7 +12,7 @@ TOL=1e-5
 
 def assign(records,targets,membership,placements,doc,review_only_ids=(),part_codes=()):
     from cad.sheets import overlaps
-    sheets={t['id']:t for t in targets if t['kind']=='sheet'}
+    sheets={t['id']:t for t in targets if t.get('kind')=='sheet' and 'bbox' in t}
     review=set(review_only_ids);cache=bbox.Cache();local={};result=[]
     from cad.part_identity import entity_identity
     # A verified native part is indivisible. Keep all its source holes/DIMs,
@@ -51,7 +51,8 @@ def assign(records,targets,membership,placements,doc,review_only_ids=(),part_cod
         outer=extent(root)
         if outer is None:continue
         for sid in candidates:
-            box=sheets[sid]['bbox']
+            box=sheets.get(sid, {}).get('bbox')
+            if not box: continue
             if not (box[0]-TOL<=outer[0] and box[1]-TOL<=outer[1] and outer[2]<=box[2]+TOL and outer[3]<=box[3]+TOL):
                 split.setdefault(root,set()).add(sid)
     for record in records:
@@ -59,7 +60,7 @@ def assign(records,targets,membership,placements,doc,review_only_ids=(),part_cod
         if '/' in ref and root in split:
             bound=extent(bound_owner(ref))
             if bound is not None:
-                ids-={sid for sid in split[root] if not overlaps(bound,sheets[sid]['bbox'])}
+                ids-={sid for sid in split[root] if sid in sheets and 'bbox' in sheets[sid] and not overlaps(bound,sheets[sid]['bbox'])}
         if not ids:continue
         record['source_sheet_ids']=sorted(ids)
         if ids<=review:record['review_only']=True

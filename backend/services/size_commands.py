@@ -135,15 +135,15 @@ def interpret_linear_request(context,request,clarifications=None):
     cleaned=re.sub(re.escape(normalized(code)),' ',text)
     cleaned=re.sub(r'\bchi tiet\s*(?:so\s*)?[a-z]?\d+\b',' ',cleaned)
     if re.search(r'\b(?:cm|inch|inches)\b|["″]',cleaned) or re.search(NUMBER+r'\s*m\b',cleaned):return None
-    explicit=list(re.finditer(r'(?:\btu\s+)?('+NUMBER+r')\s*(?:mm)?\s*(?:thanh|xuong|con|len|sang|->|→)\s*('+NUMBER+r')\s*(?:mm)?\b',cleaned))
-    absolute=list(re.finditer(r'\b(?:thanh|xuong|con|len|sang)\s*('+NUMBER+r')\s*(?:mm)?\b',cleaned))
+    explicit=list(re.finditer(r'(?:\btu\s+)?('+NUMBER+r')\s*(?:mm)?\s*(?:thanh|xuong|con|len|sang|bang|ve|den|->|→)\s*('+NUMBER+r')\s*(?:mm)?\b',cleaned))
+    absolute=list(re.finditer(r'\b(?:thanh|xuong|con|len|sang|bang|ve|den)\s*('+NUMBER+r')\s*(?:mm)?\b',cleaned))
     amount_numbers=re.findall(NUMBER,cleaned)
     before_literal=None
     if len(explicit)==1 and len(amount_numbers)==2:
         before_literal,value=[float(v.replace(',','.')) for v in explicit[0].groups()];mode='absolute'
     elif len(absolute)==1 and len(amount_numbers)==1:
         value=float(absolute[0].group(1).replace(',','.'));mode='absolute'
-    elif not absolute and not re.search(r'\b(?:thanh|xuong|con|len|sang|tu)\b',cleaned) and len(amount_numbers)==1:
+    elif not absolute and not re.search(r'\b(?:thanh|xuong|con|len|sang|tu|bang|ve|den)\b',cleaned) and len(amount_numbers)==1:
         value=float(amount_numbers[0].replace(',','.'))
         down=bool(re.search(r'\b(?:giam|ha|rut ngan|bot)\b',cleaned));up=bool(re.search(r'\b(?:tang|nang|keo dai|them)\b',cleaned))
         if down==up:return None

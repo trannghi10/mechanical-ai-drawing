@@ -111,9 +111,10 @@ def render_group(doc,plan):
     from ezdxf.addons.drawing import RenderContext,Frontend,svg,layout
     from ezdxf.addons.drawing.config import Configuration,ColorPolicy,BackgroundPolicy
     from cad.catalog import CAD_LOCK
+    from cad.renderer_patch import enhance_svg_stroke_weights
     with CAD_LOCK:
         backend=svg.SVGBackend()
-        front=Frontend(RenderContext(doc),backend,config=Configuration(color_policy=ColorPolicy.BLACK,background_policy=BackgroundPolicy.WHITE))
+        front=Frontend(RenderContext(doc),backend,config=Configuration(color_policy=ColorPolicy.COLOR,background_policy=BackgroundPolicy.WHITE))
         front.set_background('#ffffff')
         front.draw_entities([doc.entitydb[h] for h in [plan['polyline_handle'],*plan['dimension_handles']]])
-        backend.finalize();return backend.get_string(layout.Page(180,150))
+        backend.finalize();return enhance_svg_stroke_weights(backend.get_string(layout.Page(180,150)))

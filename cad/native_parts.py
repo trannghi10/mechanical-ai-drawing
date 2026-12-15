@@ -43,7 +43,7 @@ def native_part_scopes(source,sheets,codes):
                 owners=[s['id'] for s in sheets if s['layout']==layout and inside(box[:2],s['bbox']) and inside(box[2:],s['bbox'])]
                 if owners:result.append(dict(part_code=code,instance_ref=ref,sheet_ids=owners,bbox=box,
                     evidence='Native INSERT name or explicit part-code ATTRIB equals verified BOM code; full placed geometry lies inside frame'))
-        if len(result)>64000:raise ValueError('Quá 64000 instance chi tiết; cần chia nhóm trước khi sửa')
+        if len(result)>250000:raise ValueError('Quá 250000 instance chi tiết; cần chia nhóm trước khi sửa')
         matrix=entity.matrix44()*parent
         for child in doc.blocks.get(name,[]):
             if child.dxftype()=='INSERT':visit(child,ref+'/'+child.dxf.handle,matrix,layout,trail+(name,))

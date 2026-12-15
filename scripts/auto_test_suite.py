@@ -30,7 +30,10 @@ from backend.services import catalog_service as storage
 from backend.services.change_service import context_for, plan_change
 from backend.services.geometric_stretch_service import GeometricStretchEngine
 from backend.services.revision_service import apply_plan, read_revision
-from backend.services.solid_3d_service import export_3d_step
+try:  # Mô-đun xuất 3D STEP chưa có trong dự án: bài 9 sẽ ghi "chưa có chức năng" thay vì làm hỏng cả bộ
+    from backend.services.solid_3d_service import export_3d_step
+except ModuleNotFoundError:
+    export_3d_step = None
 from backend.services.tolerance_fit_service import calculate_iso_fit, recalculate_tolerance_text
 from backend.services.conditional_component_service import apply_conditional_component_logic
 
@@ -259,6 +262,9 @@ def test_9_solid_3d_export(report: TestReport):
     """Test 9: Xuất mô hình tham số 3D STEP."""
     t0 = time.time()
     doc_id = HW09_DOC
+    if export_3d_step is None:
+        report.record("9. Xuất mô hình 3D STEP", False, "Chưa có chức năng: thiếu backend/services/solid_3d_service.py", 0.0)
+        return
     try:
         step_path = export_3d_step(doc_id)
         duration = time.time() - t0

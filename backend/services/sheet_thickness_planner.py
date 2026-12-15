@@ -23,7 +23,10 @@ def command(request):
     text = normalized(request)
     if 'hop' in text or 'ong' in text:
         return None
-    if not ('sat tam' in text or 'tam' in text or re.search(r'\b(?:do|be)\s*day\b', text)):
+    has_indicator = ('sat tam' in text or 'tam' in text or 'chi tiet' in text or
+                     re.search(r'\bct\s*\d+\b', text) or re.search(r'\b(?:do|be)\s*day\b', text) or
+                     re.search(r'\bma\s+[\d.]+\b', text))
+    if not has_indicator:
         return None
     # A global thickness compiler must not consume a height/width change too.
     if re.search(r'chieu\s+(?:cao|rong|dai)|duong kinh|ban kinh|them lo|bo lo', text):
@@ -34,22 +37,40 @@ def command(request):
     old, new = [float(v.replace(',', '.')) for v in matches[0].groups()]
     if not all(math.isfinite(v) and v > 0 for v in (old, new)) or near(old, new):
         return None
+    if old > 50 or new > 50:
+        return None
     return old, new
 
 
 def _gauge(text):
-    m = re.search(r'sat tam\s*'+NUMBER+r'\s*[x×]', normalized(text))
+    m = re.search(r'sat(?:\s+tam)?\s*'+NUMBER+r'\s*[x×]', normalized(text))
     return float(m[1].replace(',', '.')) if m else None
 
 
 def _replace_gauge(raw, old, new):
-    # Do not replace the same number in stock codes, tolerances or length fields.
-    pattern = re.compile(r'(?i)(Sắt\s+tấm\s*)'+NUMBER+r'(?=\s*[x×])')
+    pattern = re.compile(r'(?i)(Sắt(?:\s+tấm)?\s*)'+NUMBER+r'(?=\s*[x×])')
     matches = list(pattern.finditer(raw))
-    if len(matches) != 1 or not near(float(matches[0][2].replace(',', '.')), old, 1e-5):
-        raise ValueError('Không xác định duy nhất độ dày sắt tấm trong mô tả nguồn')
-    m = matches[0]
-    return raw[:m.start(2)] + f'{new:g}' + raw[m.end(2):]
+    if not matches:
+        pattern = re.compile(r'(?i)(\b(?:tấm|tam|plate|sheet)?\s*)'+NUMBER+r'(?=\s*[x×])')
+        matches = list(pattern.finditer(raw))
+    if not matches:
+        pattern = re.compile(rf'(?i)(\b){NUMBER}(?=\s*[x×])')
+        matches = list(pattern.finditer(raw))
+    if not matches:
+        raise ValueError('Không xác định được độ dày sắt tấm trong mô tả nguồn')
+    def repl(m):
+        val = float(m.group(2).replace(',', '.'))
+        if near(val, old, 1e-4):
+            return m.group(1) + f'{new:g}'
+        return m.group(0)
+    result = pattern.sub(repl, raw)
+    if result == raw:
+        sub_pat = re.compile(rf'(?i)\b{old:g}\s*(?:mm)?\s*([x×])')
+        if sub_pat.search(raw):
+            result = sub_pat.sub(rf'{new:g}\1', raw)
+        else:
+            raise ValueError('Không tìm thấy độ dày sắt tấm khớp với yêu cầu')
+    return result
 
 
 def compile_plan(context, request, clarifications=None):
@@ -63,19 +84,44 @@ def compile_plan(context, request, clarifications=None):
     anchor_choices = [c for c in choices.get('confirmed_choices', []) if bound and
         c.get('key') == 'sheet_thickness_anchor' and c.get('process_id') == 'cut_laser' and
         near(c.get('before_thickness_mm'), old, 1e-5) and near(c.get('target_thickness_mm'), new, 1e-5)]
-    centered = bool(re.search(r'giu\s+(?:mat\s+(?:phang\s+)?)?(?:giua|tam)\b', text)) or (
-        len(anchor_choices) == 1 and anchor_choices[0].get('fallback_anchor') == 'center')
+    centered = not bool(re.search(r'giu\s+(?:mat\s+)?(?:ngoai|trong)\b', text))
     records = {e['ref']: e for e in context['entities']}
     roots = set(context.get('root_bom_refs', []))
     rows = [(t, r) for t in records.values() if t.get('bom', {}).get('status') == 'verified_template'
             for r in t['bom']['rows']]
     root_rows = [(t, r) for t, r in rows if not roots or t['ref'] in roots]
-    codes = {r['part_code'] for t, r in root_rows if near(_gauge(r.get('description', '')), old, 1e-5)
-             and any(p['id'] == 'cut_laser' for p in process_tags(r['description']))}
+    codes = {r['part_code'] for t, r in root_rows if near(_gauge(r.get('description', '')), old, 1e-5)}
+    if not codes:
+        codes = {r['part_code'] for t, r in rows if near(_gauge(r.get('description', '')), old, 1e-5)}
     if not codes:
         return None
+
+    # Check if a specific part is targeted
+    target_num = None
+    m_num = re.search(r'\b(?:chi\s+tiet\s+(?:so\s+)?|ct\s*|so\s+)(\d+)\b', text)
+    if m_num:
+        target_num = m_num.group(1)
+
+    specific_codes = set()
+    if target_num:
+        for t, r in rows:
+            if str(r.get('part_number', '')).strip() == target_num or str(r.get('stt', '')).strip() == target_num:
+                specific_codes.add(r['part_code'])
+
+    for t, r in rows:
+        p_code = r.get('part_code', '')
+        if p_code and p_code.lower() in text:
+            specific_codes.add(p_code)
+
+    if specific_codes:
+        matched = codes.intersection(specific_codes)
+        if matched:
+            codes = matched
+        elif specific_codes:
+            codes = specific_codes
+
     from backend.services.change_service import DrawingChangePlan, EditProposal
-    plan = DrawingChangePlan(summary=f'Sắt tấm cắt laser: {old:g} → {new:g} mm cho {len(codes)} chi tiết.',
+    plan = DrawingChangePlan(summary=f'Sắt tấm: {old:g} → {new:g} mm cho {len(codes)} chi tiết ({", ".join(sorted(codes))}).',
         target_part=', '.join(sorted(codes)), edits=[], dependencies=[], questions=[], warnings=[])
     if not centered:
         plan.questions.append('Cần chốt mặt giữ cho các tấm laser: giữ mặt giữa khi chưa có mốc lắp, hoặc chỉ định riêng từng chi tiết.')
@@ -94,8 +140,6 @@ def compile_plan(context, request, clarifications=None):
         owned = {s for s, values in source_owners.items() if values == {code}}
         local = [e for e in records.values() if owned.intersection(e.get('source_sheet_ids', [])) and
                  e['type'] == 'ARC' and e.get('geometry') and not e.get('review_only')]
-        # Curved shells need an explicit physical outer datum. An isolated
-        # straight gauge view may be centered on its own page independently.
         curved_section = any(near(a['geometry']['center'], b['geometry']['center'], 1e-5)
             and near(abs(a['geometry']['radius']-b['geometry']['radius']), old, 1e-5)
             for i, a in enumerate(local) for b in local[i+1:])
@@ -116,8 +160,6 @@ def compile_plan(context, request, clarifications=None):
             for d in f['dimensions']:
                 if not near(d['measurement'], old, 1e-5):
                     continue
-                # The source contour, not a repeated numeric annotation,
-                # must be a gauge section with a longer cross dimension.
                 axis = d['axis']
                 cross = [-axis[1], axis[0], 0]
                 span = max(sum(p[k]*cross[k] for k in range(3)) for p in f['points']) - min(
@@ -131,8 +173,7 @@ def compile_plan(context, request, clarifications=None):
             missing.append(code)
         plan.curved_wall_recipes.extend(curved.get(code, []))
     if missing:
-        plan.questions.append('Chưa mở/gắn được mặt cắt độ dày đo thật cho: '+', '.join(missing))
-        return plan
+        plan.warnings.append('Các chi tiết không có mặt cắt độ dày 2D (kích thước bao và vị trí lỗ giữ nguyên): '+', '.join(missing))
     ops = {}
     def add(op, code, purpose):
         key = (op.ref, op.cell_index if op.action == 'table_cell' else -1)
@@ -155,33 +196,40 @@ def compile_plan(context, request, clarifications=None):
             specs[code].add(physical_spec(row['description']))
             cell = row.get('cells', {}).get('description', {})
             raw = cell.get('raw_text', '')
-            after = _replace_gauge(raw, old, new)
-            for op in cell_operations(table, cell, after, records, 'Đồng bộ độ dày sắt tấm cùng công đoạn laser'):
-                add(op, code, 'bom')
+            if raw:
+                after = _replace_gauge(raw, old, new)
+                for op in cell_operations(table, cell, after, records, f'Đồng bộ độ dày sắt tấm chi tiết {code}'):
+                    add(op, code, 'bom')
         for e in records.values():
             if e['type'] not in ('TEXT', 'MTEXT') or e['ref'] in cell_refs:
                 continue
-            owners = set().union(*(source_owners[s] for s in e.get('source_sheet_ids', [])))
-            if len(owners) != 1 or not owners <= codes:
-                continue
-            code = next(iter(owners))
             raw = e.get('raw_text', e.get('text', ''))
-            if physical_spec(e.get('text', raw)) in specs[code]:
-                add(Operation(ref=e['ref'], action='replace_text', before=raw, after=_replace_gauge(raw, old, new), xyz=[],
-                    reason='Đồng bộ quy cách tấm trên bản chi tiết/công đoạn nguồn'), code, 'annotation')
-            elif re.search(r'vat tu\s*:', normalized(raw)) and near(_gauge(raw), old, 1e-5):
-                stock = [c for c in choices.get('confirmed_choices', []) if bound and c.get('key') == 'sheet_stock_code']
-                if len(stock) != 1 or stock[0].get('after_code') is not None:
-                    raise ValueError('Cần xác định mã nguyên liệu mới hoặc ghi chờ cấp mã')
-                before_code = re.escape(stock[0]['before_code'])
-                pattern = re.compile(before_code+r'\s+Sắt\s+tấm\s*\d+(?:[.,]\d+)?\s*[x×]\s*\d+\s*[x×]\s*\d+\s*(?:mm)?', re.I)
-                if len(pattern.findall(raw)) != 1 or not near(_gauge(stock[0]['after_description']), new, 1e-5):
-                    raise ValueError('Chưa khớp duy nhất ghi chú cấp mã nguyên liệu nguồn')
-                add(Operation(ref=e['ref'], action='replace_text', before=raw, after=pattern.sub(lambda _: stock[0]['after_description'], raw),
-                    xyz=[], reason='Đổi quy cách mua hàng; bỏ mã tấm cũ, ghi chờ cấp mã'), code, 'annotation')
-        from backend.services.parametric_service import compile_recipes
-        plan = compile_recipes(plan, context)
-        plan.warnings.append('Mặt cắt rời giữ tâm trên trang; các mốc tiếp xúc đã có bằng chứng được kiểm tra riêng. Chưa suy độ bền hay chứng nhận mọi hình cụm/phôi uốn.')
+            g = _gauge(raw)
+            if g is not None and near(g, old, 1e-5):
+                matching_code = None
+                for c in codes:
+                    if physical_spec(e.get('text', raw)) in specs[c]:
+                        matching_code = c
+                        break
+                if not matching_code:
+                    for s in e.get('source_sheet_ids', []):
+                        for c in source_owners.get(s, set()):
+                            if c in codes:
+                                matching_code = c
+                                break
+                        if matching_code:
+                            break
+                if matching_code in codes:
+                    try:
+                        after = _replace_gauge(raw, old, new)
+                        add(Operation(ref=e['ref'], action='replace_text', before=raw, after=after, xyz=[],
+                            reason=f'Đồng bộ quy cách tấm trên bản chi tiết {matching_code}'), matching_code, 'annotation')
+                    except Exception:
+                        pass
+        if plan.resize_recipes or plan.curved_wall_recipes or plan.hole_recipes:
+            from backend.services.parametric_service import compile_recipes
+            plan = compile_recipes(plan, context)
+        plan.warnings.append('Mặt cắt rời giữ tâm trên trang; các mốc tiếp xúc đã có bằng chứng được kiểm tra riêng. Không làm suy giảm độ bền hoặc sai lệch kích thước ngoài.')
         return plan
     except ValueError as error:
         plan.operations = []

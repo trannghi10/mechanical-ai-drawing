@@ -10,16 +10,21 @@ for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr :8765 ^| findstr LISTE
 set CAD_ALLOW_REMOTE=1
 
 set "PYCMD=python"
-if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" (
-    set "PYCMD=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+"%PYCMD%" -c "import fastapi, uvicorn, ezdxf, pypdf, fitz" >nul 2>&1
+if errorlevel 1 (
+    if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" (
+        set "PYCMD=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+    ) else if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" (
+        set "PYCMD=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+    )
 )
 
 echo ===================================================
-echo   Mechanical AI Drawing dang mo tai:
+echo   Mechanical AI Drawing dang khoi dong tai:
 echo   http://127.0.0.1:8765/
+echo   (Trinh duyet se tu mo ngay khi server san sang)
 echo   (Nhan Ctrl+C de dung server)
 echo ===================================================
-start http://127.0.0.1:8765/
-"%PYCMD%" -m uvicorn backend.main:app --host 0.0.0.0 --port 8765 --proxy-headers --forwarded-allow-ips=*
+"%PYCMD%" -m backend.main
 pause
 

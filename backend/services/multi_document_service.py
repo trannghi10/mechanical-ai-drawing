@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
-from cad.catalog import CAD_LOCK, load_document
+from cad.catalog import CAD_LOCK, CURRENT_DOCUMENT_ID, load_document
 from cad.edit_engine import digest
 from backend.services import document_atlas_service as atlas
 from backend.services.document_request_service import resolve, prepare as prepare_atlas
@@ -19,9 +19,9 @@ from backend.services.change_service import plan_change
 from backend.services.revision_service import export_dwg, read_revision, safe_id
 from backend.services.export_jobs import start as start_export_job
 
-DOC_STORAGE = Path("storage/documents")
-PROJECT_PLANS_DIR = Path("storage/project-plans")
-PROJECT_EXPORTS_DIR = Path("storage/project-exports")
+from backend.services.catalog_service import ROOT as DOC_STORAGE
+PROJECT_PLANS_DIR = DOC_STORAGE.parent / 'project-plans'
+PROJECT_EXPORTS_DIR = DOC_STORAGE.parent / 'project-exports'
 PROJECT_PLANS_DIR.mkdir(parents=True, exist_ok=True)
 PROJECT_EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -83,6 +83,117 @@ def list_project_documents() -> List[Dict[str, Any]]:
     return sorted(documents, key=lambda x: x["filename"])
 
 
+def _extract_old_val_and_keywords(request_text: str):
+    """Extract requested old dimension token and non-stopword descriptive terms."""
+    import re
+    from bom.reader import normalized
+    req_norm = normalized(request_text or "").replace(",", ".")
+    explicit_codes = set(re.findall(r"(?<![\w.])\d+(?:\.\d+){2,}(?![\w.])", request_text or ""))
+    old_val = None
+    m_tr = re.search(
+        r"(?:tu|sua|doi|thay|kich thuoc|chieu\s+(?:dai|rong|cao|day)|do day)?\s*(\d+(?:\.\d+)?)\s*(?:mm)?\s*(?:thanh|sang|len|xuong|con|bang|ve|den|->|→)\s*(\d+(?:\.\d+)?)",
+        req_norm,
+    )
+    if m_tr:
+        old_val = m_tr.group(1)
+    stops = {
+        "thay", "doi", "sua", "tang", "giam", "chi", "tiet", "so", "tu", "thanh",
+        "sang", "len", "xuong", "con", "kich", "thuoc", "chieu", "dai", "rong",
+        "cao", "day", "do", "mm", "va", "cho", "file", "toan", "bo", "ma", "cum",
+    }
+    words = [w for w in re.findall(r"[a-z0-9]+", req_norm) if len(w) >= 2 and not w.isdigit() and w not in stops]
+    return explicit_codes, old_val, words
+
+
+def _doc_confirms_match(doc_path: Path, resolution: Dict[str, Any], matched_targets: List[Dict[str, Any]], request_text: str) -> tuple[bool, List[str]]:
+    """Verify STT/CAD_DIM matches actually hold the requested old dimension/part spec, preventing cross-product collisions."""
+    import re
+    from bom.reader import normalized
+    explicit_codes, old_val, req_words = _extract_old_val_and_keywords(request_text)
+    part_codes = [c for c in (resolution.get("part_codes") or []) if c]
+    real_codes = [c for c in part_codes if not str(c).startswith("CAD_DIM_")]
+    if explicit_codes and (explicit_codes & set(real_codes)):
+        return True, real_codes
+
+    # Load BOM descriptions for matched codes from atlas evidence or part-graph-v1.json
+    desc_blobs: List[str] = []
+    ev_parts = ((resolution.get("evidence") or {}).get("parts") or [])
+    for p in ev_parts:
+        if p.get("part_code") in real_codes:
+            desc_blobs.extend(str(d) for d in (p.get("descriptions") or []))
+    pg_file = doc_path / "part-graph-v1.json"
+    if not desc_blobs and real_codes and pg_file.exists():
+        try:
+            pg = json.loads(pg_file.read_text(encoding="utf-8"))
+            for n in pg.get("nodes", []):
+                if n.get("code") in real_codes:
+                    desc_blobs.extend(str(o.get("description") or "") for o in (n.get("bom_occurrences") or []))
+        except Exception:
+            pass
+    sheet_blobs = [
+        f"{t.get('name') or ''} {' '.join(t.get('texts') or [])}"
+        for t in (matched_targets or [])
+    ]
+    combined_norm = normalized(" ".join(desc_blobs + sheet_blobs)).replace(",", ".")
+
+    # Reject CAD_DIM_ fallback matches when named component words (e.g. 'la dai') don't exist in the matched targets/BOM
+    if not real_codes and any(str(c).startswith("CAD_DIM_") for c in part_codes):
+        has_stt = bool(re.search(r"\b(?:ct|chi\s*tiet|so)\s*\d+\b", normalized(request_text)))
+        if not has_stt and req_words:
+            if not any(w in combined_norm for w in req_words):
+                return False, []
+
+    if old_val:
+        pat_old = re.compile(rf"(?<![0-9.]){re.escape(old_val)}(?![0-9.])")
+        desc_norm = normalized(" ".join(desc_blobs)).replace(",", ".") if desc_blobs else ""
+        if desc_norm and pat_old.search(desc_norm):
+            return True, real_codes
+        if sheet_blobs and pat_old.search(normalized(" ".join(sheet_blobs)).replace(",", ".")):
+            return True, real_codes
+        # If an STT match resolved to BOM part(s) whose explicit BOM specs (e.g. D508x743mm) do NOT include old_val,
+        # avoid false positives from unrelated dims inside an assembly sheet unless a CAD detail sheet explicitly holds old_val.
+        has_stt = bool(re.search(r"\b(?:ct|chi\s*tiet|so)\s*\d+\b", normalized(request_text)))
+        desc_has_explicit_spec = bool(re.search(r"\d+(?:\.\d+)?\s*[x×*]\s*\d+", desc_norm)) if desc_norm else False
+        if has_stt and desc_has_explicit_spec:
+            return False, []
+        # Check CAD DIMENSION values inside matched target sheets before rejecting
+        st_file = doc_path / "status.json"
+        if st_file.exists() and matched_targets:
+            try:
+                from cad.safe_loader import safe_readfile
+                from cad.sheets import anchor, inside
+                st = json.loads(st_file.read_text(encoding="utf-8"))
+                dxf_p = doc_path / st["dxf"]
+                if dxf_p.exists():
+                    cad_doc = safe_readfile(dxf_p)
+                    old_f = float(old_val)
+                    for tgt in matched_targets[:8]:
+                        box = tgt.get("bbox")
+                        lay = tgt.get("layout") or "Model"
+                        if not box or lay not in cad_doc.layouts:
+                            continue
+                        for ent in cad_doc.layouts.get(lay):
+                            if ent.dxftype() != "DIMENSION":
+                                continue
+                            pt = anchor(ent)
+                            if pt and inside(pt, box):
+                                mv = float(ent.get_measurement() or 0.0)
+                                dstyle_name = str(getattr(ent.dxf, "dimstyle", "") or "")
+                                if dstyle_name and dstyle_name in cad_doc.dimstyles:
+                                    lfac = cad_doc.dimstyles.get(dstyle_name).dxf.get("dimlfac", None)
+                                    if lfac is not None and float(lfac) > 1e-4:
+                                        mv *= float(lfac)
+                                txt_ov = str(ent.dxf.text or "").replace(",", ".")
+                                if abs(mv - old_f) <= 0.8 or pat_old.search(txt_ov):
+                                    return True, real_codes
+            except Exception:
+                pass
+        if not explicit_codes:
+            return False, []
+
+    return True, real_codes
+
+
 def analyze_document_for_request(document_id: str, request_text: str) -> Dict[str, Any]:
     """Inspect a single document to determine if it is affected by the user's request."""
     doc_path = DOC_STORAGE / document_id
@@ -111,12 +222,9 @@ def analyze_document_for_request(document_id: str, request_text: str) -> Dict[st
                     elif w in stexts:
                         score += 1
                 if score >= 2 or ("chi tiết" in request_text.lower() and s.get("id") in request_text):
-                    matching_sheets.append({
-                        "id": s.get("id"),
-                        "name": s.get("name") or f"Khung #{s.get('id')}",
-                        "kind": s.get("kind"),
-                        "score": score
-                    })
+                    sheet_item = dict(s)
+                    sheet_item["score"] = score
+                    matching_sheets.append(sheet_item)
         except Exception:
             pass
 
@@ -141,7 +249,8 @@ def analyze_document_for_request(document_id: str, request_text: str) -> Dict[st
     if has_candidate_token:
         try:
             job = atlas.submit(document_id)
-            for _ in range(30):
+            rep = {}
+            for _ in range(900):
                 rep = atlas.read(document_id, job["id"])
                 if rep.get("status") in ("ready", "failed"):
                     break
@@ -159,22 +268,51 @@ def analyze_document_for_request(document_id: str, request_text: str) -> Dict[st
     matched_targets = []
     part_codes = []
 
+    confirmed_part_codes = []
     if resolution and resolution.get("status") == "resolved":
-        is_affected = True
-        status_code = "affected"
-        explanation = resolution.get("message") or "Đã tìm thấy chi tiết cần sửa từ hồ sơ toàn file."
-        matched_targets = resolution.get("targets", [])
-        part_codes = resolution.get("part_codes", [])
+        cand_targets = resolution.get("targets", [])
+        ok_match, conf_codes = _doc_confirms_match(doc_path, resolution, cand_targets, request_text)
+        if ok_match:
+            is_affected = True
+            status_code = "affected"
+            explanation = resolution.get("message") or "Đã tìm thấy chi tiết cần sửa từ hồ sơ toàn file."
+            matched_targets = cand_targets
+            part_codes = resolution.get("part_codes", [])
+            confirmed_part_codes = conf_codes
+        else:
+            explanation = "Trùng STT nhưng quy cách/kích thước gốc không khớp với yêu cầu; giữ nguyên 100%."
     elif resolution and resolution.get("status") == "needs_target":
-        is_affected = True
-        status_code = "potential_match"
-        explanation = resolution.get("message") or "Có chi tiết trùng số thứ tự hoặc quy cách; cần xác nhận khung."
-        matched_targets = resolution.get("candidates", [])
+        cands = resolution.get("candidates") or []
+        confirmed_cands = []
+        for cand in cands:
+            fake_cand_targets = [
+                {"id": fid, "name": "", "texts": list(cand.get("descriptions") or [])}
+                for fid in (cand.get("frame_ids") or [None])
+            ]
+            ok_c, _ = _doc_confirms_match(
+                doc_path,
+                {"part_codes": [cand.get("part_code")]},
+                fake_cand_targets,
+                request_text,
+            )
+            if ok_c:
+                confirmed_cands.append(cand)
+        if confirmed_cands:
+            is_affected = True
+            status_code = "affected" if len(confirmed_cands) == 1 else "potential_match"
+            explanation = resolution.get("message") or "Có chi tiết trùng số thứ tự hoặc quy cách; cần xác nhận khung."
+            matched_targets = confirmed_cands
+            part_codes = [c.get("part_code") for c in confirmed_cands if c.get("part_code")]
+            confirmed_part_codes = [c for c in part_codes if not str(c).startswith("CAD_DIM_")]
+        else:
+            explanation = "Trùng STT nhưng quy cách/kích thước gốc không khớp với yêu cầu; giữ nguyên 100%."
     elif matching_sheets:
-        is_affected = True
-        status_code = "affected"
-        explanation = f"Tìm thấy {len(matching_sheets)} khung bản vẽ có tên hoặc nội dung khớp yêu cầu."
-        matched_targets = [{"id": s["id"], "kind": "sheet", "name": s["name"]} for s in matching_sheets]
+        ok_ms, _ = _doc_confirms_match(doc_path, {"part_codes": []}, matching_sheets, request_text)
+        if ok_ms:
+            is_affected = True
+            status_code = "affected"
+            explanation = f"Tìm thấy {len(matching_sheets)} khung bản vẽ có tên hoặc nội dung khớp yêu cầu."
+            matched_targets = matching_sheets
 
     return {
         "document_id": document_id,
@@ -184,6 +322,7 @@ def analyze_document_for_request(document_id: str, request_text: str) -> Dict[st
         "explanation": explanation,
         "matched_targets": matched_targets,
         "part_codes": part_codes,
+        "confirmed_part_codes": confirmed_part_codes,
         "matching_sheets": matching_sheets,
         "evidence": resolution.get("evidence") if resolution else None,
         "raw_resolution": resolution
@@ -211,8 +350,73 @@ def analyze_project(document_ids: Optional[List[str]], request_text: str) -> Dic
                     affected.append(res)
                 else:
                     unaffected.append(res)
-            except Exception as e:
+            except Exception:
                 pass
+
+    # Cross-DWG part-code propagation: if confirmed affected DWGs share an exact BOM part_code
+    # (or 4-segment base part code across finishing stages like .002 <-> .003)
+    # with another DWG under a different local STT number, re-sync that DWG via canonical part_code.
+    anchored_codes = {
+        c
+        for item in affected
+        for c in (item.get("confirmed_part_codes") or [])
+        if c and not str(c).startswith("CAD_DIM_")
+    }
+    def _base_part_code(code_str: str) -> str:
+        c = str(code_str or "").strip()
+        return c.rsplit(".", 1)[0] if len(c.split(".")) >= 4 else c
+
+    anchored_bases = {_base_part_code(c): c for c in anchored_codes}
+    if anchored_codes and unaffected:
+        import re
+        promoted_ids = set()
+        for item in unaffected:
+            doc_id = item["document_id"]
+            doc_codes: set[str] = set()
+            pg_file = DOC_STORAGE / doc_id / "part-graph-v1.json"
+            if pg_file.exists():
+                try:
+                    pg = json.loads(pg_file.read_text(encoding="utf-8"))
+                    doc_codes.update(n.get("code") for n in pg.get("nodes", []) if n.get("code"))
+                except Exception:
+                    pass
+            sh_file = DOC_STORAGE / doc_id / "sheets-v3.json"
+            if sh_file.exists():
+                try:
+                    sdata = json.loads(sh_file.read_text(encoding="utf-8"))
+                    for s in sdata.get("items", []):
+                        for sc in s.get("source_codes") or []:
+                            if sc:
+                                doc_codes.add(str(sc).strip())
+                except Exception:
+                    pass
+            if not doc_codes:
+                continue
+            shared = sorted(anchored_codes & doc_codes)
+            if not shared:
+                doc_by_base: Dict[str, List[str]] = {}
+                for dc in doc_codes:
+                    doc_by_base.setdefault(_base_part_code(dc), []).append(dc)
+                shared = sorted({dc for b in anchored_bases if b in doc_by_base for dc in doc_by_base[b]})
+            if not shared:
+                continue
+            try:
+                stripped = re.sub(r"\b(?:chi\s*tiet|ct)\s*(?:so\s*)?\d+\b", " ", request_text, flags=re.I)
+                for ac in anchored_codes:
+                    stripped = re.sub(rf"(?<![\w.]){re.escape(ac)}(?![\w.])", " ", stripped, flags=re.I)
+                stripped = re.sub(r"^\s*ma\b\s*[:\-]?\s*", "", stripped.strip(), flags=re.I)
+                stripped = re.sub(r"\s+", " ", stripped).strip()
+                sync_req = f"Mã {', '.join(shared)}: {stripped or request_text}"
+                recheck = analyze_document_for_request(doc_id, sync_req)
+                if recheck.get("is_affected"):
+                    recheck["sync_request"] = sync_req
+                    recheck["explanation"] = f"Đồng bộ theo mã chi tiết dùng chung ({', '.join(shared)}): {recheck.get('explanation') or ''}"
+                    affected.append(recheck)
+                    promoted_ids.add(doc_id)
+            except Exception:
+                pass
+        if promoted_ids:
+            unaffected = [u for u in unaffected if u["document_id"] not in promoted_ids]
 
     # Sort affected files so best matches appear first
     affected.sort(key=lambda x: (x.get("status") != "affected", x.get("filename")))
@@ -235,7 +439,7 @@ def analyze_project(document_ids: Optional[List[str]], request_text: str) -> Dic
     }
 
 
-def plan_project_changes(document_ids: List[str], request_text: str) -> Dict[str, Any]:
+def plan_project_changes(document_ids: List[str], request_text: str, author_name: Optional[str] = None, author_role: Optional[str] = None) -> Dict[str, Any]:
     """Generate synchronous change plans for all affected documents in the project."""
     analysis = analyze_project(document_ids, request_text)
     affected = analysis["affected_documents"]
@@ -252,11 +456,45 @@ def plan_project_changes(document_ids: List[str], request_text: str) -> Dict[str
     def _plan_single(item):
         doc_id = item["document_id"]
         fname = item["filename"]
-        targets = item["matched_targets"]
+        targets = item.get("matched_targets") or []
         evidence = item.get("evidence")
 
+        token = CURRENT_DOCUMENT_ID.set(doc_id)
         try:
-            plan = plan_change(doc_id, targets, request_text, document_reading=evidence)
+            from backend.services import catalog_service as storage
+            all_doc_sheets = []
+            try:
+                all_doc_sheets = list(storage.load_fresh_sheets(doc_id) or [])
+            except Exception:
+                all_doc_sheets = []
+            if not targets and all_doc_sheets:
+                targets = all_doc_sheets
+            if not targets:
+                from cad.sheets import discover_sheets
+                try:
+                    st = storage.read_status(doc_id)
+                    dxf = storage.folder(doc_id) / st['dxf']
+                    s_list = discover_sheets(dxf)
+                    if s_list:
+                        targets = [s_list[0]]
+                except Exception:
+                    pass
+            if not targets:
+                targets = [{'id': 'layout_Model', 'kind': 'sheet', 'layout': 'Model'}]
+
+            eff_req = item.get("sync_request") or request_text
+            plan_targets = all_doc_sheets or targets
+            plan = plan_change(
+                doc_id,
+                plan_targets,
+                eff_req,
+                document_reading=evidence,
+                root_target_ids=[t["id"] for t in targets if t.get("id")],
+                all_sheets=all_doc_sheets or targets,
+                whole_document=True,
+                author_name=author_name,
+                author_role=author_role,
+            )
             return {
                 "document_id": doc_id,
                 "filename": fname,
@@ -273,6 +511,8 @@ def plan_project_changes(document_ids: List[str], request_text: str) -> Dict[str
                 "status": "plan_error",
                 "error": str(e)
             }
+        finally:
+            CURRENT_DOCUMENT_ID.reset(token)
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -281,6 +521,8 @@ def plan_project_changes(document_ids: List[str], request_text: str) -> Dict[str
     result = {
         "project_plan_id": project_plan_id,
         "request": request_text,
+        "author_name": author_name,
+        "author_role": author_role,
         "plans": plans,
         "created_at": time.time()
     }
@@ -291,7 +533,7 @@ def plan_project_changes(document_ids: List[str], request_text: str) -> Dict[str
     return result
 
 
-def apply_project_changes(project_plan_id: str) -> Dict[str, Any]:
+def apply_project_changes(project_plan_id: str, author_name: Optional[str] = None, author_role: Optional[str] = None) -> Dict[str, Any]:
     """Apply the project change plan across all affected DWGs, export full files, and bundle ZIP."""
     plan_path = PROJECT_PLANS_DIR / f"{project_plan_id}.json"
     if not plan_path.exists():
@@ -300,6 +542,8 @@ def apply_project_changes(project_plan_id: str) -> Dict[str, Any]:
     pdata = json.loads(plan_path.read_text(encoding="utf-8"))
     plans = pdata.get("plans", [])
     request_text = pdata.get("request", "")
+    eff_author_name = author_name or pdata.get("author_name")
+    eff_author_role = author_role or pdata.get("author_role")
 
     from backend.services.revision_service import apply_plan
     from backend.services.checked_preview_service import apply as apply_checked_preview
@@ -317,17 +561,21 @@ def apply_project_changes(project_plan_id: str) -> Dict[str, Any]:
         plan_id = item["plan_id"]
 
         try:
-            with CAD_LOCK:
-                # 1. Apply revision (support both checked preview plans and full plans)
-                rev = None
-                try:
-                    rev = apply_checked_preview(doc_id, plan_id)
-                except Exception:
-                    rev = apply_plan(doc_id, plan_id)
-                rev_id = rev["id"]
+            token = CURRENT_DOCUMENT_ID.set(doc_id)
+            try:
+                with CAD_LOCK:
+                    # 1. Apply revision (support both checked preview plans and full plans)
+                    rev = None
+                    try:
+                        rev = apply_checked_preview(doc_id, plan_id)
+                    except Exception:
+                        rev = apply_plan(doc_id, plan_id, author_name=eff_author_name, author_role=eff_author_role)
+                    rev_id = rev["id"]
 
-                # 2. Export full DWG (scope='document' ensures 100% CAD & block preservation)
-                dwg_path = export_dwg(doc_id, rev_id, require_approval=False, scope="document")
+                    # 2. Export full DWG (scope='document' ensures 100% CAD & block preservation)
+                    dwg_path = export_dwg(doc_id, rev_id, require_approval=False, scope="document")
+            finally:
+                CURRENT_DOCUMENT_ID.reset(token)
 
             # 3. Create public download URL
             dwg_url = f"/documents/{doc_id}/revisions/{rev_id}/exports"

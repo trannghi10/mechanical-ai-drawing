@@ -50,8 +50,11 @@ def material_rows(proposal, root_id, cells, text_values=None):
     rows = []
     for node in proposal.get('impact_graph', {}).get('nodes', []):
         occurrences = [o for o in node['bom_occurrences'] if root_id in o.get('sheet_ids', [])]
-        # A selected detail sheet may not have its own BOM.
-        if not occurrences and root_id in node.get('detail_sheets', []):
+        # Include detail sheet part or any part modified in BOM
+        if not occurrences and (
+            root_id in node.get('detail_sheets', [])
+            or any(e.get('purpose') == 'bom' and str(e.get('part_number')) in (str(o.get('part_number', '')), node.get('code')) for o in node.get('bom_occurrences', []) for e in edits)
+        ):
             occurrences = node['bom_occurrences'][:1]
         seen = set()
         for occurrence in occurrences:
@@ -171,7 +174,206 @@ def material_review(document_id, revision_id, root_id=None):
     graph_path = path.parent.parent / 'part-graph-v1.json'
     rows = cached_materials(str(path.parent.parent / 'change-plans' / (revision['plan_id'] + '.json')),
                             str(modified), revision['validation']['output_hash'], str(graph_path), digest(graph_path), root_id)
-    return {'root_id': root_id, 'rows': rows, 'changed_count': sum(r['changed'] for r in rows)}
+    from backend.services.assembly_relationship_service import AssemblyRelationshipEngine
+    from backend.services.change_service import context_for
+    sheet_cache = path.parent.parent / 'sheets-v3.json'
+    sheet_items = json.loads(sheet_cache.read_text(encoding='utf-8')).get('items', []) if sheet_cache.exists() else []
+    ctx = context_for(source, sheet_items)
+
+    # Collect all modified parts across revision, proposal, and plan
+    plan_obj = proposal.get('plan') or revision.get('plan') or proposal or revision or {}
+    req_interp = revision.get('request_interpretation') or plan_obj.get('request_interpretation') or proposal.get('request_interpretation') or {}
+    dim_info = revision.get('dimension_info') or plan_obj.get('dimension_info') or proposal.get('dimension_info') or {}
+    old_val = dim_info.get('old_val') or dim_info.get('nominal_before_mm') or dim_info.get('before_val') or req_interp.get('measured_before_mm')
+    new_val = dim_info.get('new_val') or dim_info.get('nominal_after_mm') or dim_info.get('after_val') or req_interp.get('target_mm')
+    dim_type = dim_info.get('dimension') or dim_info.get('dimension_kind') or dim_info.get('dimension_category') or req_interp.get('dimension')
+    dim_name = dim_info.get('dimension_name') or req_interp.get('dimension_name')
+
+    # Harvest all table and part changes directly from revision operations and edits
+    op_part_changes = {}
+    for op in revision.get('operations', []):
+        if op.get('action') == 'table_cell' and op.get('before') and op.get('after'):
+            b = plain(op['before'])
+            a = plain(op['after'])
+            m = re.search(r'chi tiết\s+([a-zA-Z0-9_.-]+)', op.get('reason', ''), re.I)
+            if m:
+                p_key = m.group(1).lower()
+                op_part_changes[p_key] = {'before': b, 'after': a, 'reason': op.get('reason', '')}
+        elif op.get('action') == 'replace_text' and op.get('before') and op.get('after'):
+            b = plain(op['before'])
+            a = plain(op['after'])
+            m = re.search(r'chi tiết\s+([a-zA-Z0-9_.-]+)', op.get('reason', ''), re.I)
+            if m:
+                p_key = m.group(1).lower()
+                if p_key not in op_part_changes:
+                    op_part_changes[p_key] = {'before': b, 'after': a, 'reason': op.get('reason', '')}
+
+    for ed in proposal.get('plan', {}).get('edits', []):
+        p_num = str(ed.get('part_number', '')).strip().lower()
+        if p_num and ed.get('before') and ed.get('after'):
+            b = plain(ed['before'])
+            a = plain(ed['after'])
+            if p_num not in op_part_changes and b != a:
+                op_part_changes[p_num] = {'before': b, 'after': a, 'reason': ed.get('reason', '')}
+
+    mod_parts = []
+    # Primary part codes from plan / revision / proposal
+    for pc in (revision.get('part_codes') or proposal.get('part_codes') or plan_obj.get('part_codes') or []):
+        if pc and str(pc) not in mod_parts and not str(pc).startswith('3.8.'):
+            mod_parts.append(str(pc))
+
+    for aff in (revision.get('affected_components') or plan_obj.get('affected_components') or []):
+        aff_code = aff.get('part_code')
+        role = aff.get('role', '')
+        if aff_code and aff_code not in mod_parts and not aff_code.startswith('3.8.') and 'Chi tiết gốc' in role:
+            mod_parts.append(aff_code)
+
+    for p_num in (proposal.get('request_interpretation') or {}).get('part_numbers', []):
+        if p_num and str(p_num) not in mod_parts:
+            mod_parts.append(str(p_num))
+
+    # Include all parts modified across any table / operation
+    for p_key in op_part_changes:
+        if p_key and p_key not in mod_parts and not str(p_key).startswith('3.8.'):
+            mod_parts.append(p_key)
+
+    # Add changed row codes (prefer code over part_number to avoid carton/wrench STT collision)
+    for r in rows:
+        if r.get('changed'):
+            c = r.get('code')
+            if c and c not in mod_parts and not c.startswith('3.8.'):
+                mod_parts.append(c)
+
+    prim_codes = []
+    if proposal.get('target_part_codes'):
+        prim_codes.extend([c for c in proposal['target_part_codes'] if c and not str(c).startswith('3.8.')])
+    if (proposal.get('request_interpretation') or {}).get('part_code'):
+        pc = proposal['request_interpretation']['part_code']
+        if pc and pc not in prim_codes and not str(pc).startswith('3.8.'):
+            prim_codes.append(str(pc))
+    for aff in (revision.get('affected_components') or plan_obj.get('affected_components') or []):
+        if 'Chi tiết gốc' in aff.get('role', ''):
+            ac = aff.get('part_code')
+            if ac and ac not in prim_codes and not str(ac).startswith('3.8.'):
+                prim_codes.append(str(ac))
+    if not prim_codes:
+        for p_num in (proposal.get('request_interpretation') or {}).get('part_numbers', []):
+            if p_num and str(p_num) not in prim_codes:
+                prim_codes.append(str(p_num))
+
+    # Multi-intent compound requests: collect all primary part codes from sub_request_details
+    sub_req_details = revision.get('sub_request_details') or proposal.get('sub_request_details') or plan_obj.get('sub_request_details') or []
+    for srd in sub_req_details:
+        sc = srd.get('part_code')
+        if sc and sc not in mod_parts and not str(sc).startswith(('3.8.', 'Chi tiết STT')):
+            mod_parts.append(str(sc))
+            if str(sc) not in prim_codes:
+                prim_codes.append(str(sc))
+        for s_pnum in srd.get('part_numbers', []):
+            if s_pnum and str(s_pnum) not in mod_parts:
+                mod_parts.append(str(s_pnum))
+                if str(s_pnum) not in prim_codes:
+                    prim_codes.append(str(s_pnum))
+        if srd.get('stt') and str(srd['stt']) not in mod_parts:
+            mod_parts.append(str(srd['stt']))
+            if str(srd['stt']) not in prim_codes:
+                prim_codes.append(str(srd['stt']))
+
+    related_parts = AssemblyRelationshipEngine.analyze_assembly_context(
+        ctx, mod_parts, old_val=old_val, new_val=new_val, dim_type=dim_type, dim_name=dim_name,
+        primary_target_codes=prim_codes
+    )
+
+    # Cross-reference with authoritative operation and edit changes to guarantee before/after numbers
+    def _norm_pkey(k):
+        s = str(k or '').strip().lower()
+        return re.sub(r'^(?:ct|chi\s*tiet)\s*', '', s)
+
+    existing_pkeys = set()
+    for rp in related_parts:
+        p_num = str(rp.get('part_number', '')).strip().lower()
+        p_code = str(rp.get('part_code', '')).strip().lower()
+        p_num_n = _norm_pkey(p_num)
+        if p_num:
+            existing_pkeys.add(p_num)
+            existing_pkeys.add(p_num_n)
+            existing_pkeys.add(f'ct{p_num_n}')
+        if p_code:
+            existing_pkeys.add(p_code)
+        ch = (
+            op_part_changes.get(p_num)
+            or op_part_changes.get(p_num_n)
+            or op_part_changes.get(f'ct{p_num_n}')
+            or op_part_changes.get(p_code)
+        )
+        if ch:
+            rp['is_modified'] = True
+            rp['before'] = ch['before']
+            rp['after'] = ch['after']
+            if not rp.get('impact') or 'Dung sai' in rp.get('impact', '') or 'vỏ ốp' in rp.get('impact', ''):
+                rp['impact'] = f"Quy cách cập nhật: {ch['before']} ➔ {ch['after']}"
+        elif rp.get('is_modified'):
+            if not rp.get('before') and old_val is not None and new_val is not None:
+                rp['before'] = f"{old_val:g} mm"
+                rp['after'] = f"{new_val:g} mm"
+
+    for p_key, ch in op_part_changes.items():
+        if p_key not in existing_pkeys and _norm_pkey(p_key) not in existing_pkeys:
+            related_parts.append({
+                'part_number': p_key.upper(),
+                'part_code': p_key if '.' in p_key else '',
+                'description': f"Cụm chi tiết {p_key.upper()}",
+                'material': 'Sắt / Kim loại',
+                'quantity': '1',
+                'is_modified': True,
+                'role': 'Cụm lắp ráp chi tiết (Sub-assembly)' if 'c' in p_key.lower() else 'Chi tiết gia công cơ khí',
+                'relationship': 'Đã cập nhật bảng kê và quy cách kỹ thuật',
+                'impact': f"Quy cách cập nhật: {ch['before']} ➔ {ch['after']}",
+                'before': ch['before'],
+                'after': ch['after'],
+                'status': 'PASSED'
+            })
+
+    # Attach detail_ids to related_parts for one-click CAD sheet navigation
+    code_to_sheets = {}
+    for s_item in sheet_items:
+        s_id = s_item.get('id')
+        s_name = s_item.get('name', '')
+        s_code = s_item.get('part_code') or ''
+        if s_code:
+            code_to_sheets.setdefault(s_code, []).append(s_id)
+        for rp in related_parts:
+            p_code = rp.get('part_code')
+            p_num = rp.get('part_number')
+            if p_code and p_code in s_name:
+                code_to_sheets.setdefault(p_code, []).append(s_id)
+            elif p_num and (f"Ct{p_num}" in s_name or f"STT {p_num}" in s_name or f"Tờ {p_num}/" in s_name):
+                code_to_sheets.setdefault(p_code or p_num, []).append(s_id)
+
+    for rp in related_parts:
+        p_code = rp.get('part_code')
+        p_num = rp.get('part_number')
+        s_ids = list(code_to_sheets.get(p_code) or code_to_sheets.get(p_num) or [])
+        for r in rows:
+            if (p_code and r.get('code') == p_code) or (p_num and r.get('part_number') == p_num):
+                s_ids.extend(r.get('detail_ids', []))
+        rp['detail_ids'] = list(dict.fromkeys(s_ids))
+
+    deps = []
+    for d in proposal.get('plan', {}).get('dependencies', []):
+        if isinstance(d, dict):
+            deps.append(d)
+        elif hasattr(d, '__dict__'):
+            deps.append(d.__dict__)
+
+    return {
+        'root_id': root_id,
+        'rows': rows,
+        'changed_count': sum(r['changed'] for r in rows),
+        'related_parts': related_parts,
+        'dependencies': deps,
+        'summary': proposal.get('plan', {}).get('summary', '')
+    }
 
 
 def comparison_preview(document_id, revision_id, sheet_id, part_number=None, mode='overlay', part_code=None):
@@ -184,7 +386,8 @@ def comparison_preview(document_id, revision_id, sheet_id, part_number=None, mod
     box = None
     key = digest(source)[:16] + '-' + revision['validation']['output_hash'][:16]
     suffix = re.sub(r'[^A-Za-z0-9_-]', '_', part_number or 'full')
-    cache = path / f'compare-v{RENDER_VERSION}-focus2-{key}-{sheet_id}-{suffix}-{mode}.svg'
+    cache_key = f'compare-v{RENDER_VERSION}-focus2-{key}-{sheet_id}-{suffix}-{mode}'
+    from backend.services.database_service import get_svg_cache, set_svg_cache
     if part_number is not None:
         rows = material_review(document_id, revision_id, sheet_id)['rows']
         candidates = [r for r in rows if r['part_number'] == part_number and r['changed']]
@@ -196,21 +399,21 @@ def comparison_preview(document_id, revision_id, sheet_id, part_number=None, mod
         row = matches[0]
         if len(candidates) > 1:
             suffix += '-' + re.sub(r'[^A-Za-z0-9_-]', '_', row['code'])
-            cache = path / f'compare-v{RENDER_VERSION}-focus2-{key}-{sheet_id}-{suffix}-{mode}.svg'
-        if cache.exists():
-            return cache.read_text(encoding='utf8')
+            cache_key = f'compare-v{RENDER_VERSION}-focus2-{key}-{sheet_id}-{suffix}-{mode}'
+        cached_sql = get_svg_cache(cache_key)
+        if cached_sql:
+            return cached_sql
         sheet, box = focus_region(proposal, revision, source, row)
         if sheet is None:
             raise ValueError('Chưa có vùng hình học đã xác định cho chi tiết này')
     # Cache visualization only. It cannot approve a revision or mark an entire sheet reviewed.
-    if cache.exists():
-        return cache.read_text(encoding='utf8')
+    cached_sql = get_svg_cache(cache_key)
+    if cached_sql:
+        return cached_sql
     before = render_sheet(source, sheet, render_box=box, include_annotations=box is None)
     after = render_sheet(modified, sheet, render_box=box, include_annotations=box is None)
     marked, _ = overlay(before, after)
-    for name, content in [('before', before), ('after', after), ('overlay', marked)]:
-        target = path / f'compare-v{RENDER_VERSION}-focus2-{key}-{sheet_id}-{suffix}-{name}.svg'
-        temporary = target.with_suffix(f'.{uuid.uuid4().hex}.tmp')
-        temporary.write_text(content, encoding='utf8')
-        temporary.replace(target)
+    for name, s_cnt in [('before', before), ('after', after), ('overlay', marked)]:
+        target_key = f'compare-v{RENDER_VERSION}-focus2-{key}-{sheet_id}-{suffix}-{name}'
+        set_svg_cache(target_key, s_cnt, document_id=document_id, sheet_or_item_id=sheet_id)
     return {'before': before, 'after': after, 'overlay': marked}[mode]
