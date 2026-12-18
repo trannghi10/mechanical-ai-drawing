@@ -112,18 +112,41 @@ def _parse_explicit_in_clause(
                 seen.add(key)
                 out.append({"old": ov, "new": nv, "delta": nv - ov, "role": role})
 
+    # Che phần "AxB thành MxN" đã đọc để không ghép nhầm số giữa hai bộ (vd 60 -> 31 trong "30x60 thành 31x61")
+    masked = cl
+    for s0, e0 in consumed_spans:
+        masked = masked[:s0] + " " * (e0 - s0) + masked[e0:]
+    masked_norm = norm_vn(masked)
+
+    # "31 (đang 30)" / "31 (hiện 30)" / "31 (cũ 30)": số mới kèm số hiện tại trong ngoặc
+    cur_pat = re.compile(
+        r"[dDøØrR]?(\d+(?:\.\d+)?)\s*(?:mm)?\s*\(\s*(?:dang la|dang|hien tai la|hien tai|hien la|hien|cu la|cu|truoc la|truoc do la|old|current)"
+        r"\s*:?\s*[dDøØrR]?(\d+(?:\.\d+)?)\s*(?:mm)?\s*\)",
+        re.I,
+    )
+    for m in cur_pat.finditer(masked_norm):
+        old_v, new_v = float(m.group(2)), float(m.group(1))
+        if abs(old_v - new_v) < 1e-4:
+            continue
+        role = _infer_role_from_clause(norm_vn(masked_norm[: m.start()]) or cl_norm, ref_val=old_v)
+        key = (round(old_v, 3), round(new_v, 3), role)
+        if key not in seen:
+            seen.add(key)
+            out.append({"old": old_v, "new": new_v, "delta": new_v - old_v, "role": role})
+    masked_norm = cur_pat.sub(lambda m: " " * len(m.group(0)), masked_norm)
+
+    # "bằng" chỉ là động từ đổi khi câu dùng "thay A bằng B" (tránh "lỗ 10 bằng 2 vít")
+    bang = "|bằng|bang" if re.search(r"\bthay\b", cl_norm) else ""
     pat = re.compile(
-        rf"(?:(?:từ|from)\s*)?[dDøØrR]?(\d+(?:\.\d+)?)\s*(?:mm)?\s*{verb_bridge}(?:thành|sang|lên|xuống|về|tới|đến|thanh|len|xuong|ve|toi|den|to|into|->|=>|→)\s*[dDøØrR]?(\d+(?:\.\d+)?)",
+        rf"(?:(?:từ|from)\s*)?[dDøØrR]?(\d+(?:\.\d+)?)\s*(?:mm)?\s*{verb_bridge}(?:thành|sang|lên|xuống|về|tới|đến|còn|thanh|len|xuong|ve|toi|den|con{bang}|to|into|->|=>|→|➔)\s*[dDøØrR]?(\d+(?:\.\d+)?)",
         re.I,
     )
     # Match on normalized-accent string OR raw string while keeping offset mapping via cl_norm for Vietnamese verb bridges
-    target_strs = [(cl, cl_norm)] if cl != cl_norm else [(cl, cl_norm)]
+    target_strs = [(masked, masked_norm)]
     for raw_s, norm_s in target_strs:
         # First pass on raw_s handles accented words ("đổi thành", "về"); second on norm_s catches unaccented/mixed phrasings
         for probe in (raw_s, norm_s):
             for m in pat.finditer(probe):
-                if probe is raw_s and any(s0 <= m.start() and m.end() <= e0 for s0, e0 in consumed_spans):
-                    continue
                 try:
                     old_v = float(m.group(1))
                     new_v = float(m.group(2))
@@ -211,6 +234,12 @@ def _pick_source_dim_for_role(
             if any(abs(v - (a + b)) <= 1.0 or (v - (a + b)) in uset for i_a, a in enumerate(smalls) for b in smalls[i_a:]):
                 parent_chain_vals.add(v)
 
+    # "chiều dài / chiều cao" không kèm số cũ = kích thước bao lớn nhất theo phương đó, không phải con số lặp nhiều lần
+    max_by_ori: Dict[str, float] = {}
+    for ori_k, vlist in vals_by_ori.items():
+        if vlist:
+            max_by_ori[ori_k] = max(vlist)
+
     scored: List[Tuple[float, float]] = []
     for d in filtered_cands:
         mv = float(d.get("measurement") or 0.0)
@@ -234,6 +263,8 @@ def _pick_source_dim_for_role(
         elif role == "height":
             if ori == "Vertical" and not is_circ:
                 s += 90.0
+                if target_val is None and abs(mv - max_by_ori.get(ori, 0.0)) <= 0.5:
+                    s += 60.0
             elif is_circ:
                 s -= 80.0
             s += min(38.0, math.log1p(mv) * 6.0) + consensus_bonus + span_ratio * 26.0
@@ -252,6 +283,12 @@ def _pick_source_dim_for_role(
         elif role in ("length", "width"):
             if ori == "Horizontal" and not is_circ:
                 s += 85.0
+                # chỉ khi chiều dài bao ngang rõ ràng là kích thước dài nhất (≥10% hơn bao đứng); khung tròn D1038 x 983
+                # (bao ngang 1043 ~ bao đứng 1038) là mơ hồ -> giữ cách chấm điểm theo đồng thuận các hình chiếu
+                other_max = max((v for k, v in max_by_ori.items() if k != ori and k in ("Horizontal", "Vertical")), default=0.0)
+                if role == "length" and target_val is None and abs(mv - max_by_ori.get(ori, 0.0)) <= 0.5 \
+                        and mv >= 1.10 * other_max:
+                    s += 60.0
             elif not is_circ:
                 s += 40.0
             else:
@@ -283,6 +320,39 @@ def _pick_source_dim_for_role(
         return None
     scored.sort(key=lambda x: -x[0])
     return scored[0][1]
+
+
+def _is_geometric_half(dims: List[Dict[str, Any]], half_val: float, full_val: float) -> bool:
+    """Có kích thước 'nửa khoảng' THẬT: cùng phương với một kích thước toàn phần full_val, chung một đầu với nó và đầu kia
+    nằm ở giữa khoảng. Hai con số chỉ tình cờ bằng nửa nhau (bàn 1200 x 600) không phải nửa khoảng."""
+    def ends(d: Dict[str, Any], ax: int) -> Optional[Tuple[float, float]]:
+        try:
+            a, b = float(d["p1"][ax]), float(d["p2"][ax])
+        except Exception:
+            return None
+        return (min(a, b), max(a, b))
+
+    fulls = [d for d in dims if not d.get("is_circular") and abs(float(d.get("measurement") or 0.0) - full_val) <= 1.0]
+    halves = [d for d in dims if not d.get("is_circular") and abs(float(d.get("measurement") or 0.0) - half_val) <= 1.0]
+    for f in fulls:
+        ori = f.get("orientation")
+        if ori not in ("Horizontal", "Vertical"):
+            continue
+        ax = 0 if ori == "Horizontal" else 1
+        fe = ends(f, ax)
+        if not fe or fe[1] - fe[0] <= 1e-6:
+            continue
+        tol = 0.02 * (fe[1] - fe[0])
+        mid = (fe[0] + fe[1]) * 0.5
+        for h in halves:
+            if h.get("orientation") != ori:
+                continue
+            he = ends(h, ax)
+            if not he:
+                continue
+            if (abs(he[0] - fe[0]) <= tol and abs(he[1] - mid) <= tol) or (abs(he[1] - fe[1]) <= tol and abs(he[0] - mid) <= tol):
+                return True
+    return False
 
 
 def resolve_request_transitions(
@@ -356,6 +426,26 @@ def resolve_request_transitions(
             cl_norm,
         )
         m_both_side = re.search(r"moi\s*(?:ben|phia|dau)\s*(\d+(?:\.\d+)?)\s*(?:mm)?\b", cl_norm)
+        # Không động từ: "dài thêm 10mm", "cao thêm 20", "rộng ra 5", "ngắn đi 10", "mỏng bớt 1", "dày hơn 2mm"
+        m_adj = None if (m_delta or m_both_side) else re.search(
+            r"\b(dai|rong|cao|day|to|lon|ngan|hep|thap|mong|nho)\s+(?:them|ra|hon|bot|di|lai|xuong)\s*(\d+(?:\.\d+)?)\s*(?:mm)?\b",
+            cl_norm,
+        )
+        if m_adj:
+            adj = m_adj.group(1)
+            if role == "dimension":
+                role = {"dai": "length", "ngan": "length", "rong": "width", "hep": "width", "cao": "height",
+                        "thap": "height", "day": "thickness", "mong": "thickness"}.get(adj, role)
+            delta = (-1.0 if adj in ("ngan", "hep", "thap", "mong", "nho") or re.search(r"\b(bot|xuong)\b", m_adj.group(0))
+                     else 1.0) * float(m_adj.group(2))
+            old_v = _pick_source_dim_for_role(role, dims)
+            if old_v is not None and abs(delta) > 1e-4 and old_v + delta > 0.1:
+                new_v = round(old_v + delta, 3)
+                key = (round(old_v, 3), round(new_v, 3), role)
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"old": old_v, "new": new_v, "delta": new_v - old_v, "role": role})
+                continue
         if m_delta or m_both_side:
             if m_both_side:
                 mag = float(m_both_side.group(1)) * 2.0
@@ -405,7 +495,8 @@ def resolve_request_transitions(
                 if not isinstance(sub, dict):
                     continue
                 ax = str(sub.get("axis") or "")
-                role_map = {"dai": "length", "rong": "width", "cao": "height", "day": "thickness", "duong_kinh": "diameter"}
+                role_map = {"dai": "length", "rong": "width", "ngang": "width", "cao": "height", "doc": "height",
+                            "day": "thickness", "duong_kinh": "diameter"}
                 role = role_map.get(ax, "dimension")
                 nv = sub.get("new_value")
                 ov = sub.get("old_value")
@@ -841,7 +932,7 @@ def derive_coupled_dimension_rules(
                         seen_comp.add(mv)
                         _add_rule(mv, mv + d_id, "concentric_companion")
         half_pure = round(id_old * 0.5, 2)
-        if any(not d.get("is_circular") and abs(d["measurement"] - half_pure) <= 1.0 for rec in sheet_records for d in rec.get("dims", [])):
+        if any(_is_geometric_half(rec.get("dims", []), half_pure, id_old) for rec in sheet_records):
             _add_rule(half_pure, id_new * 0.5, "half_span")
         for rec in sheet_records:
             if any(k in rec.get("name_norm", "") for k in ("giang", "thanh", "brace", "strut", "xuong")) and len(rec.get("curves", [])) == 0:

@@ -223,6 +223,7 @@ class MaterialEstimationService:
         falling back to part-graph-v1.json or catalog.json.
         """
         items: List[Dict[str, Any]] = []
+        from backend.services.catalog_service import source_dxf
         doc_folder = Path("storage/documents") / document_id
         
         # Determine DXF source: revision modified.dxf or converted original.dxf
@@ -230,9 +231,9 @@ class MaterialEstimationService:
             from backend.services.revision_service import safe_id
             dxf_file = doc_folder / "revisions" / safe_id(revision_id) / "modified.dxf"
             if not dxf_file.is_file():
-                dxf_file = doc_folder / "converted" / "original.dxf"
+                dxf_file = source_dxf(document_id)
         else:
-            dxf_file = doc_folder / "converted" / "original.dxf"
+            dxf_file = source_dxf(document_id)
 
         # 1. Try reading ACAD_TABLEs in DXF
         if dxf_file.is_file():

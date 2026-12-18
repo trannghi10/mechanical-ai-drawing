@@ -44,6 +44,63 @@ def folder(document_id):
     raise FileNotFoundError(f'Document không tồn tại: {document_id}')
 
 
+def source_dxf(document_id):
+    """DXF nguồn của bản vẽ, bất kể người dùng tải lên DWG (đổi sang converted/original.dxf) hay DXF / ảnh scan
+    (giữ nguyên original.dxf). Trả về đường dẫn có thể chưa tồn tại khi file chưa đọc xong."""
+    base = folder(document_id)
+    converted = base / 'converted' / 'original.dxf'
+    if converted.is_file():
+        return converted
+    try:
+        rel = json.loads((base / 'status.json').read_text(encoding='utf-8')).get('dxf')
+        if rel and (base / rel).is_file():
+            return base / rel
+    except Exception:
+        pass
+    if (base / 'original.dxf').is_file():
+        return base / 'original.dxf'
+    return converted
+
+
+_DWG_FROM_DXF_LOCK = threading.Lock()
+
+
+def ensure_dwg_from_dxf(document_folder):
+    """Người dùng tải lên DXF (hoặc ảnh scan đã dựng thành DXF): AutoCAD (bóc tách hình chiếu, plugin sửa kích thước)
+    cần DWG, nên dựng original.dwg từ original.dxf một lần bằng ODA (giữ nguyên handle). Trả về đường dẫn DWG hoặc None."""
+    base = Path(document_folder)
+    dwg = base / 'original.dwg'
+    dxf = base / 'original.dxf'
+    if dwg.is_file() and dwg.stat().st_size > 100:
+        return dwg
+    if not dxf.is_file():
+        return None
+    with _DWG_FROM_DXF_LOCK:
+        if dwg.is_file() and dwg.stat().st_size > 100:
+            return dwg
+        from cad.converter import converter_path, run_oda_hidden
+        oda = converter_path()
+        if not oda:
+            LOG.warning('Không có ODA converter để dựng DWG từ DXF (%s)', base)
+            return None
+        out = base / '_dwg_from_dxf'
+        out.mkdir(exist_ok=True)
+        try:
+            for audit in ('0', '1'):
+                # Không đệ quy, chỉ đúng original.dxf (thư mục còn revisions/ converted/ ...)
+                run_oda_hidden([str(oda), str(base), str(out), 'ACAD2018', 'DWG', '0', audit, 'original.dxf'], timeout=300)
+                made = out / 'original.dwg'
+                if made.is_file() and made.stat().st_size > 100:
+                    made.replace(dwg)
+                    return dwg
+        except Exception as error:
+            LOG.warning('Dựng DWG từ DXF thất bại (%s): %s', base, error)
+        finally:
+            import shutil
+            shutil.rmtree(out, ignore_errors=True)
+    return None
+
+
 def write_json(path, data):
     from backend.services.job_context import ACTOR
     actor=ACTOR.get()
@@ -406,6 +463,8 @@ def process(document_id, source):
                 normalize_source(path, source)
             except Exception as norm_err:
                 LOG.warning('Pseudo-dimension normalisation skipped: %s', norm_err)
+            if source == path / 'original.dxf':
+                ensure_dwg_from_dxf(path)
         from cad.catalog import discover
         catalog = discover(source)
         write_json(path / 'catalog.json', catalog)

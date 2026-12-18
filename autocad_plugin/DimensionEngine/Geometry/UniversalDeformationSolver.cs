@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.Json.Serialization;
@@ -48,6 +48,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
         [JsonPropertyName("moving_side_limit_axis")]
         public double? MovingSideLimitAxis { get; set; }
+
+        [JsonPropertyName("new_text_override")]
+        public string? NewTextOverride { get; set; }
     }
 
     public sealed class ConcentricBatchState
@@ -55,6 +58,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
         public Dictionary<ObjectId, double> InitialCurveRadii { get; } = new();
         public Dictionary<string, double> MinInitialRadiusByCenter { get; } = new(StringComparer.Ordinal);
         public HashSet<string> DeformedCenters { get; } = new(StringComparer.Ordinal);
+        // Kích thước đích mà bộ giải đã tự dời chân (chân không có nét hình nào kéo theo): bước gắn lại chân theo hình
+        // không được trả chân về chỗ cũ (nó có thể đang bám một nét ngoài phạm vi sửa, vd đường dóng của hình chiếu khác).
+        public HashSet<ObjectId> SolverPlacedDims { get; } = new();
 
         public static string CenterKey(Point3d c) =>
             $"{Math.Round(c.X, 1).ToString("F1", CultureInfo.InvariantCulture)}_{Math.Round(c.Y, 1).ToString("F1", CultureInfo.InvariantCulture)}";
@@ -410,6 +416,62 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 }
             }
 
+            // 1c. Đường kính đơn lẻ (lỗ khoan Ø6 -> Ø8, đĩa/bas tiện Ø50 -> Ø55) không phải vành đồng tâm lớn: đổi bán kính
+            // đúng đường tròn/cung có tâm và cỡ này. Kéo giãn thẳng như kích thước dài thì vòng tròn không hề to ra.
+            if (targetDim is DiametricDimension singleDia)
+            {
+                Point3d dc = singleDia.ChordPoint + (singleDia.FarChordPoint - singleDia.ChordPoint) * 0.5;
+                double rawOldD = singleDia.ChordPoint.DistanceTo(singleDia.FarChordPoint);
+                double rawNewD = rawOldD + deltaTotal;
+                if (rawOldD > 1e-6 && rawNewD > 0.2)
+                {
+                    double oldR = rawOldD * 0.5, newR = rawNewD * 0.5;
+                    double rTol = Math.Max(0.05, oldR * 0.02);
+                    double cTol = Math.Max(0.1, oldR * 0.05);
+                    int dChanged = 0;
+                    foreach (var ent in scopeEntities)
+                    {
+                        if (ent is Circle dcC && dcC.Center.DistanceTo(dc) <= cTol && Math.Abs(dcC.Radius - oldR) <= rTol)
+                        {
+                            if (!dcC.IsWriteEnabled) dcC.UpgradeOpen();
+                            dcC.Radius = newR;
+                            modifiedIds.Add(dcC.ObjectId);
+                            dChanged++;
+                        }
+                        else if (ent is Arc dcA && dcA.Center.DistanceTo(dc) <= cTol && Math.Abs(dcA.Radius - oldR) <= rTol)
+                        {
+                            if (!dcA.IsWriteEnabled) dcA.UpgradeOpen();
+                            dcA.Radius = newR;
+                            modifiedIds.Add(dcA.ObjectId);
+                            dChanged++;
+                        }
+                    }
+                    if (dChanged > 0)
+                    {
+                        try
+                        {
+                            if (!singleDia.IsWriteEnabled) singleDia.UpgradeOpen();
+                            Vector3d u1 = (singleDia.ChordPoint - dc).GetNormal();
+                            Vector3d u2 = (singleDia.FarChordPoint - dc).GetNormal();
+                            singleDia.ChordPoint = dc + u1 * (rawNewD * 0.5);
+                            singleDia.FarChordPoint = dc + u2 * (rawNewD * 0.5);
+                            singleDia.RecordGraphicsModified(true);
+                            modifiedIds.Add(singleDia.ObjectId);
+                        }
+                        catch { }
+                        summary?.Add(new ChangeSummaryEntry
+                        {
+                            EntityHandle = edit.TargetDimHandle,
+                            EntityType = targetDim.GetType().Name,
+                            ChangeType = "Local Diameter Circle/Arc Update",
+                            BeforeValue = $"Ø{oldMeas:F2}mm",
+                            AfterValue = $"Ø{edit.NewMeasurement:F2}mm ({dChanged} entities)"
+                        });
+                        return;
+                    }
+                }
+            }
+
             // 2. Chế độ biến đổi PHẲNG THEO PHƯƠNG DIMENSION GỐC (bất kỳ góc 0°, 90°, nghiêng θ)
             if (!TryExtractDimAxisAndEndpoints(targetDim, out Point3d p1, out Point3d p2, out Vector3d axis))
                 return;
@@ -466,6 +528,13 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 if (candAnchor >= spanLo - 0.05 && candAnchor <= spanHi + 0.05)
                 {
                     anchorProj = candAnchor;
+                    // Vùng dung sai quanh vết cắt phải nhỏ hơn khoảng từ vết cắt tới hai đầu kích thước: nếu không, cạnh
+                    // cần dời (mặt trên tấm dày 20, vết cắt cách 2.5 mm, dung sai 3 mm) bị coi là nằm trên vết cắt và đứng yên.
+                    double gapEnds = Math.Min(anchorProj - spanLo, spanHi - anchorProj);
+                    if (gapEnds > 1e-6)
+                    {
+                        cutTol = Math.Min(cutTol, Math.Max(0.15, gapEnds * 0.45));
+                    }
                 }
             }
             var perpAxis = new Vector3d(-axis.Y, axis.X, 0);
@@ -705,7 +774,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                             cutPass.PosFactor,
                             cutTol,
                             oldMeas,
-                            limitProj);
+                            limitProj,
+                            spanLo,
+                            spanHi);
                     }
 
                     if (changed && modifiedIds.Add(ent.ObjectId))
@@ -1016,6 +1087,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                         targetDim.RecomputeDimensionBlock(true);
                         targetDim.RecordGraphicsModified(true);
                         modifiedIds.Add(targetDim.ObjectId);
+                        batchState?.SolverPlacedDims.Add(targetDim.ObjectId);
                     }
                 }
             }
@@ -1427,6 +1499,31 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             double maxRadialEffect = outerRingR + 28.0;
 
             double newInnerR = Math.Max(30.0, innerRingR + deltaR);
+
+            // Lỗ / chi tiết nhỏ nằm ở VÙNG GIỮA của đế tròn (lỗ bắt chân, lỗ bắt trụ cách tâm < 55% bán kính ngoài) gắn với
+            // chi tiết lắp ở giữa, không gắn với mép: đổi đường kính đế thì chúng giữ nguyên vị trí. Lỗ sát mép vẫn theo mép.
+            // Ngưỡng 55% bán kính ngoài: lỗ gần tâm hơn hẳn gần mép (vòng bu lông R110 trên đế R240) là lỗ giữa.
+            double centralKeepR = outerRingR >= 100.0 ? outerRingR * 0.55 : -1.0;
+            bool IsCentralSmallFeature(Entity e)
+            {
+                if (centralKeepR <= 0) return false;
+                if (e is Circle sc0)
+                    return sc0.Radius <= 15.0 && sc0.Center.DistanceTo(centerPt) > 2.0 && sc0.Center.DistanceTo(centerPt) <= centralKeepR;
+                if (e is Arc sa0)
+                    return sa0.Radius <= 15.0 && sa0.Center.DistanceTo(centerPt) > 2.0 && sa0.Center.DistanceTo(centerPt) <= centralKeepR;
+                if (e is Line sl0)
+                    return sl0.Length <= 40.0 && sl0.StartPoint.DistanceTo(centerPt) <= centralKeepR && sl0.EndPoint.DistanceTo(centerPt) <= centralKeepR;
+                if (e is Polyline sp0 && sp0.NumberOfVertices > 0 && sp0.Bounds != null)
+                {
+                    var ex0 = sp0.GeometricExtents;
+                    if (Math.Max(ex0.MaxPoint.X - ex0.MinPoint.X, ex0.MaxPoint.Y - ex0.MinPoint.Y) > 40.0) return false;
+                    for (int i = 0; i < sp0.NumberOfVertices; i++)
+                        if (sp0.GetPoint3dAt(i).DistanceTo(centerPt) > centralKeepR) return false;
+                    return true;
+                }
+                return false;
+            }
+
             var horizHoleTargetX = new Dictionary<double, double>();
             var vertHoleTargetY = new Dictionary<double, double>();
             var horizDistinctPos = new List<double>();
@@ -1436,7 +1533,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             {
                 foreach (var ent in scopeEntities)
                 {
-                    if (ent is Circle hc && hc.Radius <= 15.0)
+                    if (ent is Circle hc && hc.Radius <= 15.0 && !IsCentralSmallFeature(hc))
                     {
                         double dc = hc.Center.DistanceTo(centerPt);
                         if (dc > 30.0 && dc <= innerRingR - 15.0)
@@ -1685,6 +1782,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             foreach (var ent in scopeEntities)
             {
                 if (calloutHandledIds.Contains(ent.ObjectId)) continue;
+                if (IsCentralSmallFeature(ent)) continue;
                 if (ent is Circle c)
                 {
                     double distCenter = c.Center.DistanceTo(centerPt);
@@ -2087,8 +2185,80 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     ? (r <= bInner + (1.0 / wScale) ? 0.0 : Math.Clamp((r - bInner) / bSpan, 0.0, 1.0))
                     : (r >= bRefOuter - (1.0 / wScale) ? 0.0 : Math.Clamp((bRefOuter - r) / bSpan, 0.0, 1.0));
 
+                // Đoạn THẲNG nối tiếp cung (chân thẳng của tấm vòm, cánh thẳng của thanh la cong): không nằm trên vòng tròn nên
+                // không được dời theo hướng tâm từng đầu (chân bị nghiêng, dài 75 thành 74.908). Đoạn chạm đầu cung bị nong
+                // được tịnh tiến nguyên đoạn theo đúng lượng dời của đầu cung đó; nét nối hai chân (đáy chân) chỉ dời đầu chạm.
+                var junctions = new List<(Point3d P, Vector3d Shift)>();
                 foreach (var ent in ents)
                 {
+                    if (ent is not Arc ja) continue;
+                    if (ja.Center.DistanceTo(cPt) > 15.0 / wScale || ja.Radius <= 40.0 / wScale) continue;
+                    double jw = LocalWeight(ja.Radius);
+                    double newR = Math.Max(5.0, ja.Radius + lDelta * jw);
+                    foreach (var jp in new[] { ja.StartPoint, ja.EndPoint })
+                    {
+                        Vector3d rv = jp - ja.Center;
+                        if (rv.Length < 1e-6) continue;
+                        junctions.Add((jp, (ja.Center + rv.GetNormal() * newR) - jp));
+                    }
+                }
+                var lineTranslate = new Dictionary<ObjectId, Vector3d>();
+                var secondJunctions = new List<(Point3d P, Vector3d Shift)>();
+                if (junctions.Count > 0)
+                {
+                    double jTol = 0.05 / wScale;
+                    foreach (var ent in ents)
+                    {
+                        if (ent is not Line jl) continue;
+                        foreach (var j in junctions)
+                        {
+                            bool atS = jl.StartPoint.DistanceTo(j.P) <= jTol, atE = jl.EndPoint.DistanceTo(j.P) <= jTol;
+                            if (!atS && !atE) continue;
+                            lineTranslate[jl.ObjectId] = j.Shift;
+                            secondJunctions.Add((atS ? jl.EndPoint : jl.StartPoint, j.Shift));
+                            break;
+                        }
+                    }
+                }
+
+                foreach (var ent in ents)
+                {
+                    if (ent is Line tl && (lineTranslate.Count > 0 || secondJunctions.Count > 0))
+                    {
+                        if (lineTranslate.TryGetValue(tl.ObjectId, out Vector3d tv))
+                        {
+                            if (tv.Length > 1e-9)
+                            {
+                                tl.StartPoint += tv;
+                                tl.EndPoint += tv;
+                                tl.RecordGraphicsModified(true);
+                                modifiedIds.Add(tl.ObjectId);
+                            }
+                            continue;
+                        }
+                        double jTol2 = 0.05 / wScale;
+                        bool touched2 = false;
+                        Point3d s0 = tl.StartPoint, e0 = tl.EndPoint;
+                        foreach (var sj in secondJunctions)
+                        {
+                            if (s0.DistanceTo(sj.P) <= jTol2) { tl.StartPoint = s0 + sj.Shift; touched2 = true; }
+                            else if (e0.DistanceTo(sj.P) <= jTol2) { tl.EndPoint = e0 + sj.Shift; touched2 = true; }
+                        }
+                        foreach (var j in junctions)
+                        {
+                            if (s0.DistanceTo(j.P) <= jTol2 || e0.DistanceTo(j.P) <= jTol2) touched2 = true;
+                        }
+                        if (touched2)
+                        {
+                            if (tl.StartPoint.DistanceTo(s0) > 1e-9 || tl.EndPoint.DistanceTo(e0) > 1e-9)
+                            {
+                                tl.RecordGraphicsModified(true);
+                                modifiedIds.Add(tl.ObjectId);
+                            }
+                            continue;
+                        }
+                        // Đoạn thẳng nằm trong dải vành nhưng không nối vào đầu cung nào, mà có đầu chạm nét đã tịnh tiến: giữ nguyên
+                    }
                     if (!isFixedInnerAnchor && flatBarZones.Count > 0 && ent.Bounds != null &&
                         TryMatchFlatBarZone(ent.GeometricExtents, flatBarZones, out _))
                     {
@@ -2546,7 +2716,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             double posFactor,
             double cutTol,
             double dimSpan,
-            double? movingSideLimitAxis = null)
+            double? movingSideLimitAxis = null,
+            double? footLo = null,
+            double? footHi = null)
         {
             bool InMovingBand(double p, bool isPosSide)
             {
@@ -2656,6 +2828,27 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                         return true;
                     }
                     return false;
+                }
+
+                // Rãnh/lỗ nhỏ khép kín bị ranh giới vùng kéo cắt ngang (vd rãnh định vị 4mm, kích thước đo tới TÂM rãnh):
+                // dịch nguyên khối theo phía chứa tâm, không co méo rãnh (4 -> 3) làm tâm chỉ dời nửa bước.
+                if (movingSideLimitAxis.HasValue && (maxP - minP) <= 25.0 && pl.NumberOfVertices >= 3 &&
+                    (pl.Closed || pl.GetPoint3dAt(0).DistanceTo(pl.GetPoint3dAt(pl.NumberOfVertices - 1)) < 1e-6))
+                {
+                    double lim = movingSideLimitAxis.Value;
+                    double mid = (minP + maxP) * 0.5;
+                    bool crossesLimit = minP < lim && maxP > lim;
+                    if (crossesLimit && (minP > anchorProj + cutTol || maxP < anchorProj - cutTol))
+                    {
+                        bool posSide = minP > anchorProj + cutTol;
+                        bool centreMoves = posSide ? mid <= lim : mid >= lim;
+                        if (!centreMoves) return false;
+                        Vector3d shift = axis * (deltaTotal * (posSide ? posFactor : negFactor));
+                        if (shift.Length <= 1e-6) return false;
+                        pl.TransformBy(Matrix3d.Displacement(shift));
+                        pl.RecordGraphicsModified(true);
+                        return true;
+                    }
                 }
 
                 bool moved = false;
@@ -2819,22 +3012,42 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 double pEnd = ep.GetAsVector().DotProduct(axis);
                 Vector3d sShift = GetPointShift(pStart);
                 Vector3d eShift = GetPointShift(pEnd);
-                if ((sShift - eShift).Length < 1e-6)
-                {
-                    if (sShift.Length > 1e-6)
-                    {
-                        a.Center += sShift;
-                        a.RecordGraphicsModified(true);
-                        return true;
-                    }
-                    return false;
-                }
-
                 Point3d midPt = a.GetPointAtDist(Math.Max(1e-4, a.Length * 0.5));
                 double pMid = midPt.GetAsVector().DotProduct(axis);
-                double spanSE = pEnd - pStart;
-                double frac = Math.Abs(spanSE) > 1e-4 ? Math.Clamp((pMid - pStart) / spanSE, 0.0, 1.0) : 0.5;
-                Vector3d midShift = sShift + ((eShift - sShift) * frac);
+                Vector3d midShift;
+                if ((sShift - eShift).Length < 1e-6)
+                {
+                    // Hai đầu cung cùng một phía vết cắt nhưng thân cung vượt sang phía kia (cung uốn chữ U, đo chiều cao
+                    // cung 181 -> 190): giữ hai đầu theo phía của chúng, đáy cung theo phía của nó -> cung sâu thêm đúng lượng.
+                    Vector3d mShift = GetPointShift(pMid);
+                    // Chỉ uốn lại khi cung CHÍNH LÀ thứ kích thước đo: hai đầu ở một chân, đáy ở chân kia (chiều cao cung uốn).
+                    // Cung khác chỉ đi qua vết cắt (biên dạng cong của chi tiết) vẫn dời nguyên khối như trước.
+                    bool spansDim = false;
+                    if (footLo.HasValue && footHi.HasValue && dimSpan > 1e-6)
+                    {
+                        double tolF = Math.Max(1.0, Math.Abs(footHi.Value - footLo.Value) * 0.15);
+                        bool endsLo = Math.Abs(pStart - footLo.Value) <= tolF && Math.Abs(pEnd - footLo.Value) <= tolF;
+                        bool endsHi = Math.Abs(pStart - footHi.Value) <= tolF && Math.Abs(pEnd - footHi.Value) <= tolF;
+                        spansDim = (endsLo && Math.Abs(pMid - footHi.Value) <= tolF) || (endsHi && Math.Abs(pMid - footLo.Value) <= tolF);
+                    }
+                    if (!spansDim || (mShift - sShift).Length < 1e-6)
+                    {
+                        if (sShift.Length > 1e-6)
+                        {
+                            a.Center += sShift;
+                            a.RecordGraphicsModified(true);
+                            return true;
+                        }
+                        return false;
+                    }
+                    midShift = mShift;
+                }
+                else
+                {
+                    double spanSE = pEnd - pStart;
+                    double frac = Math.Abs(spanSE) > 1e-4 ? Math.Clamp((pMid - pStart) / spanSE, 0.0, 1.0) : 0.5;
+                    midShift = sShift + ((eShift - sShift) * frac);
+                }
 
                 Point3d newStart = sp + sShift;
                 Point3d newMid = midPt + midShift;

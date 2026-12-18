@@ -164,6 +164,7 @@ _Y
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # không bật cửa sổ console khi chạy AutoCAD
             )
         except subprocess.TimeoutExpired:
             return False, working_dwg, f"AutoCAD accoreconsole bị quá thời gian ({timeout}s).", {}
@@ -227,6 +228,7 @@ _Y
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # không bật cửa sổ console khi chạy AutoCAD
             )
         except subprocess.TimeoutExpired:
             return False, {}, f"AutoCAD accoreconsole bóc tách bị quá thời gian ({timeout}s)."
@@ -705,6 +707,7 @@ def publish_approved_pdf_job(
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # không bật cửa sổ console khi chạy AutoCAD
             )
         except Exception as ex:
             return False, output_pdf_path, f"Lỗi chạy accoreconsole PUBLISH_APPROVED_PDF: {ex}"

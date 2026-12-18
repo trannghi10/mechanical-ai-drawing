@@ -28,7 +28,7 @@ from backend.services import catalog_service as storage
 logger = logging.getLogger(__name__)
 
 VERSION = 4
-SHOWN_VALUES = "shown4"  # 'value' = số ghi trên bản vẽ (góc theo độ, nhân DIMLFAC) + 'kind' (linear/angle/radius/diameter)
+SHOWN_VALUES = "shown6"  # 'value' = số ghi trên bản vẽ (góc theo độ, nhân DIMLFAC) + 'kind' (linear/angle/radius/diameter)
 _LOCK = threading.RLock()
 _ACTIVE: Set[str] = set()
 
@@ -44,7 +44,7 @@ def _path(document_id: str) -> Path:
 
 
 def _source_key(document_id: str) -> Optional[str]:
-    src = storage.folder(document_id) / "converted" / "original.dxf"
+    src = storage.source_dxf(document_id)
     if not src.is_file():
         return None
     st = src.stat()
@@ -135,6 +135,9 @@ def _shown_value(doc: Any, handle: str) -> Optional[float]:
         if _dim_kind(e) == "angle":
             shown = _angle_text_value(doc, e)
             return round(shown if shown is not None else m, 4)
+        ov_num = _numeric_override(e) if m >= 0.1 else None  # kích thước suy biến (đo ~0) giữ như cũ
+        if ov_num is not None:
+            return round(ov_num, 4)
         st = doc.dimstyles.get(e.dxf.get("dimstyle", "Standard"))
         lv = e.override().get("dimlfac")
         lfac = float(lv if lv is not None else (st.dxf.get("dimlfac", 1.0) if st is not None else 1.0)) or 1.0
@@ -143,13 +146,27 @@ def _shown_value(doc: Any, handle: str) -> Optional[float]:
         return None
 
 
+def _numeric_override(e: Any) -> Optional[float]:
+    """Chữ ghi đè thuần một con số (vd nét vẽ dài 3 nhưng người vẽ gõ "1.5"): người đọc bản vẽ thấy và nói số đó."""
+    import re as _re
+    txt = str(e.dxf.get("text") or "").strip()
+    if not txt or "<>" in txt:
+        return None
+    plain = _re.sub(r"\\[A-Za-z][^;\\]*;|[{}]", "", txt)
+    plain = _re.sub(r"(?i)%%[cdp]|[ØøR]", "", plain).strip().replace(",", ".")
+    if not _re.fullmatch(r"\d+(?:\.\d+)?", plain):
+        return None
+    v = float(plain)
+    return v if v > 0 else None
+
+
 def _apply_shown_values(document_id: str, data: Dict[str, Any], doc: Any = None) -> bool:
     """Đổi 'value' của mọi kích thước sang số ghi trên bản vẽ (một lần cho mỗi kết quả quan sát)."""
     if data.get("values") == SHOWN_VALUES:
         return False
     if doc is None:
         import ezdxf
-        src = storage.folder(document_id) / "converted" / "original.dxf"
+        src = storage.source_dxf(document_id)
         if not src.is_file():
             return False
         doc = ezdxf.readfile(str(src))
@@ -199,7 +216,9 @@ def angle_edit_message(document_id: str, request_text: str) -> Optional[str]:
 def submit(document_id: str, force: bool = False) -> Dict[str, Any]:
     """Chạy nền (một lần cho mỗi file nguồn). Gọi lại khi đang chạy / đã xong thì chỉ trả trạng thái."""
     cur = read(document_id)
-    if not force and cur.get("status") in ("ready", "running"):
+    # "running" mà không có luồng nào đang chạy trong tiến trình này = job đã mất khi server khởi động lại: chạy lại
+    stale = cur.get("status") == "running" and document_id not in _ACTIVE
+    if not force and not stale and cur.get("status") in ("ready", "running"):
         return cur
     key = _source_key(document_id)
     if not key:
@@ -707,6 +726,147 @@ def _sheet_texts(doc: Any, box: Any, limit: int = 60) -> List[str]:
     return (hits + others)[:limit]
 
 
+_PRODUCT_CODE_RE = re.compile(r"(?<![\d.])\d\.\d\.\d{5}(?![\d])")
+
+
+def _split_sheet_title(title: str) -> tuple:
+    """'Bas sắt 2x25.6x45mm (Chi Tiết 8 · 8.1.06759.002 · Tờ 01/02)' -> ('Bas sắt 2x25.6x45mm', ['Chi Tiết 8', ...])."""
+    m = re.match(r"^(?P<main>.*?)\s*\((?P<info>[^()]*)\)\s*$", str(title or "").strip())
+    if not m:
+        return re.sub(r"\s+", " ", str(title or "")).strip(), []
+    pieces = [p.strip() for p in m.group("info").split("·") if p.strip()]
+    return re.sub(r"\s+", " ", m.group("main")).strip(), pieces
+
+
+def _product_code(document_id: str, titles: List[str]) -> str:
+    m = _PRODUCT_CODE_RE.search(document_id or "")
+    if m:
+        return m.group(0)
+    from collections import Counter
+    cnt = Counter(c for t in titles for c in set(_PRODUCT_CODE_RE.findall(t)))
+    if cnt:
+        code, n = cnt.most_common(1)[0]
+        if n * 2 >= len(titles):
+            return code
+    return ""
+
+
+def _is_generic_title(main: str) -> bool:
+    return (not re.search(r"[^\W\d_]", main)) or bool(
+        re.match(r"^(bản\s*vẽ|ban\s*ve|khung\s*#|toàn\s*bộ|toan\s*bo|sheet|tờ\b)", main, re.I))
+
+
+_SPEC_NAME_RE = re.compile(r"^([^\W\d_][^\n()]{1,60}?\d+(?:[.,]\d+)?(?:\s*x\s*\d+(?:[.,]\d+)?){1,3}\s*mm)\b", re.I)
+
+
+def _spec_name_from_texts(texts: List[str]) -> str:
+    """Tên chi tiết kèm quy cách trong khung tên ('Sắt hộp 2x30x60x571.5mm (Cắt laser)' -> 'Sắt hộp 2x30x60x571.5mm');
+    bỏ dòng vật tư / ghi chú ('- Vật tư: ... Sắt hộp chữ nhật rỗng 30x60x2x6000mm')."""
+    for t in texts or []:
+        t = re.sub(r"\s+", " ", str(t or "")).strip()
+        if not t or t[0] in "-*•+" or re.match(r"^(vật\s*tư|vat\s*tu|ghi\s*chú|ghi\s*chu|yêu\s*cầu|note)", t, re.I):
+            continue
+        m = _SPEC_NAME_RE.match(t)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _sheet_part_name(title: str, product_code: str, texts: Optional[List[str]] = None) -> str:
+    """Tên chi tiết của tờ CHI TIẾT RIÊNG (khung tên có mã chi tiết riêng, không phải tờ cụm / tờ sản phẩm):
+    mọi kích thước trên tờ đó thuộc đúng chi tiết này. '' nếu tờ không phải tờ chi tiết riêng."""
+    main, pieces = _split_sheet_title(title)
+    if main and _is_generic_title(main) and texts:
+        # Tờ đặt tên chung ('Bản vẽ Tổ phôi'): lấy tên chi tiết + quy cách ghi trong khung tên
+        main = _spec_name_from_texts(texts)
+    if not main or _is_generic_title(main) or not pieces:
+        return ""
+    low = [p.lower() for p in pieces]
+    if any(p.startswith("cụm") or p.startswith("cum ") for p in low):
+        return ""
+    is_ct = any(re.match(r"^ct\s*\d", p) for p in low)
+    codes = [p for p in pieces if re.match(r"^\d+(?:\.\d+){2,}$", p)]
+    if not codes and not is_ct:
+        return ""
+    if product_code and not is_ct and any(c.startswith(product_code) for c in codes):
+        return ""
+    return main
+
+
+def _product_name_from_titles(document_id: str, titles: List[str], ai_names: List[str]) -> str:
+    """Tên sản phẩm = tên trong khung tên của tờ mang mã sản phẩm (vd 9.1.08326 -> 'Chân bàn sắt 571.5x60x30mm'),
+    không phải tên chi tiết của tờ đầu tiên AI xem. Không có tờ đó -> tên AI đoán nhiều nhất."""
+    from collections import Counter
+    code = _product_code(document_id, titles)
+    if code:
+        cand = Counter()
+        for t in titles:
+            main, pieces = _split_sheet_title(t)
+            if not main or _is_generic_title(main):
+                continue
+            low = [p.lower() for p in pieces]
+            if any(re.match(r"^(ct\s*\d|cụm|cum |chi tiết|chi tiet)", p) for p in low):
+                continue
+            if any(p.startswith(code) for p in pieces):
+                cand[main] += 1
+        if cand:
+            return cand.most_common(1)[0][0]
+    names = [n for n in ai_names if n]
+    return Counter(names).most_common(1)[0][0] if names else ""
+
+
+def _family_name(name: str) -> str:
+    """'Bas sắt 2x25.6x45mm' -> 'Bas sắt' (bỏ quy cách có số)."""
+    words = str(name or "").split()
+    while words and re.search(r"\d", words[-1]):
+        words.pop()
+    return " ".join(words)
+
+
+def _parts_from_part_sheets(result: Dict[str, Any], product_code: str,
+                            sheet_texts: Optional[Dict[str, List[str]]] = None) -> None:
+    """Tờ chi tiết riêng: gán kích thước cho đúng chi tiết ghi ở khung tên. Tránh gộp các chi tiết cùng họ khác mã
+    (Bas sắt 2x25.6x45 / 2x25.6x55.6 / 2x10.6x25.6) thành một 'Bas sắt'."""
+    parts = {p["name"]: p for p in result.get("parts") or [] if p.get("name")}
+    renamed: Dict[str, Set[str]] = {}
+    sheet_texts = sheet_texts or {}
+    cache: Dict[str, str] = {}
+
+    def part_of(title: str) -> str:
+        if title not in cache:
+            cache[title] = _sheet_part_name(title, product_code, sheet_texts.get(title))
+        return cache[title]
+
+    for d in result.get("dimensions") or []:
+        pn = part_of(str(d.get("sheet") or ""))
+        if not pn or pn == d.get("part"):
+            continue
+        renamed.setdefault(pn, set()).add(str(d.get("part") or ""))
+        d["part"] = pn
+    if not renamed:
+        return
+    for pn, olds in renamed.items():
+        entry = parts.setdefault(pn, {"name": pn, "aliases": [], "description": ""})
+        fam = _family_name(pn)
+        al = entry.setdefault("aliases", [])
+        for a in [fam] + sorted(olds):
+            # Tên cũ chỉ làm tên gọi khác nếu cùng họ (Bas sắt ~ Bas sắt 2x25.6x45mm), không lấy tên chi tiết khác
+            if a and a != pn and a not in al and _norm(fam).startswith(_norm(_family_name(a)) or "\x00"):
+                al.append(a)
+            src = parts.get(a)
+            if src and src is not entry:
+                for k in ("description", "material", "location", "function"):
+                    if not entry.get(k) and src.get(k):
+                        entry[k] = src[k]
+    for v in result.get("views") or []:
+        pn = part_of(str(v.get("sheet") or ""))
+        if pn:
+            v["parts"] = [pn]
+    used = {d.get("part") for d in result.get("dimensions") or []}
+    used |= {p for v in result.get("views") or [] for p in v.get("parts") or []}
+    result["parts"] = [p for p in parts.values() if p["name"] in used]
+
+
 def _attach_part_details(result: Dict[str, Any], first_parts: Dict[str, Dict[str, Any]]) -> None:
     """Vật liệu / vị trí / chức năng + nơi chi tiết xuất hiện trên bản vẽ (tờ, hình chiếu) cho từng chi tiết cuối cùng."""
     from collections import Counter
@@ -787,8 +947,13 @@ def _sheet_regions(document_id: str, doc: Any = None):
     groups = []
     plain = []  # tờ có hình nhưng không có kích thước DIMENSION (vd file xuất từ Inventor, kích thước đã Explode)
     used = set()
+    # Bảng mẫu dung sai (25(h6)/25(m5)… kèm chữ DUNG SAI) không phải hình chi tiết: không đọc như chi tiết
+    ref_tables = ap.reference_table_regions(doc) if doc is not None else []
     for sh in targets:
         sbb = [float(v) for v in sh["bbox"][:4]]
+        scx, scy = (sbb[0] + sbb[2]) / 2, (sbb[1] + sbb[3]) / 2
+        if any(r[0] <= scx <= r[2] and r[1] <= scy <= r[3] for r in ref_tables):
+            continue
         regs = [r for r in auto_regions if r.get("region_id") not in used and inside(center(r.get("bounding_box") or {}), sbb)]
         if not regs:
             v_in = [v for v in all_views if inside(center(v.get("bounding_box") or {}), sbb)]
@@ -828,7 +993,9 @@ def looks_like_dimension_edit(request: str) -> bool:
     if re.search(r"\b(so luong|vat lieu|ghi chu|tieu de|ten ban ve|nguoi ve|ngay|bang ke|ma so|ma hang|chu thich)\b", t):
         return False
     size_word = re.search(r"\b(kich thuoc|dai|rong|cao|day|duong kinh|ban kinh|khoang cach|phi|mm|lo|tam|chieu)\b", t)
-    pair = re.search(r"\d+(?:[.,]\d+)?\s*(?:mm)?\s*(?:thanh|len|xuong|sang|->|→)\s*\d", t)
+    from backend.services.cad_chat_service import _extract_pairs
+
+    pair = bool(_extract_pairs(request))
     return bool(size_word or pair)
 
 
@@ -996,6 +1163,9 @@ def build(document_id: str, progress: Optional[Callable[[str], None]] = None) ->
     dims = list(by_h.values())
     if not dims and not (no_dims and (parts or summaries)):
         raise ValueError("AI chưa nhận diện được kích thước nào trên bản vẽ.")
+    product_name = _product_name_from_titles(
+        document_id, [j["title"] for j in jobs],
+        [str((ai or {}).get("product_name") or "").strip() for ai in results]) or product_name
     result = {
         "document_id": document_id,
         "product_name": product_name,
@@ -1019,6 +1189,12 @@ def build(document_id: str, progress: Optional[Callable[[str], None]] = None) ->
             assign_feature_groups(result["dimensions"])
     if limitation:
         result["edit_limitation"] = limitation
+    titles = [j["title"] for j in jobs]
+    product_code = _product_code(document_id, titles)
+    try:
+        _parts_from_part_sheets(result, product_code, {j["title"]: j.get("texts") or [] for j in jobs})
+    except Exception as err:
+        logger.warning("Part-sheet naming skipped (%s): %s", document_id, err)
     _attach_part_details(result, first_parts)
     for d in result["dimensions"]:
         for k in ("_ext", "_first_part", "_first_feature"):
@@ -1063,11 +1239,71 @@ _STOP = {"doi", "thanh", "len", "xuong", "sang", "tu", "o", "cua", "cho", "va", 
          "chi", "phan", "kich", "thuoc", "giu", "nguyen", "dong", "thoi", "toi", "giup", "nhe", "lai", "sua"}
 
 
+_CONNECTOR_RE = re.compile(
+    # Dấu chấm hết câu ('... 31. đổi 334...') / sau số thứ tự ('1. đổi'), không phải dấu thập phân (2.5)
+    r"[,;\n]|\.(?=\s|$)|\b(?:va|dong thoi|roi|sau do|cung luc|cung voi|tiep theo|them nua|con nua|ngoai ra)\b"
+)
+_PAIR_SPAN_RE = re.compile(
+    r"(?:\b(?:doi|sua|chinh|thay|tang|giam)\s+)?(?:\btu\s*)?\d+(?:\.\d+)?\s*(?:mm)?\s*"
+    r"(?:thanh|sang|len|xuong|ve|toi|den|con|bang|->|=>|→|➔)\s*\d+(?:\.\d+)?(?:\s*mm)?"
+)
+_LEAD_VERBS_RE = re.compile(r"\b(?:doi|sua|chinh|thay|tang|giam|lai|giup|hay|vui long|nho|cho|toi|minh|em|anh|ban)\b")
+
+
+def _split_request_clauses(req_norm: str) -> List[str]:
+    """Tách yêu cầu nhiều thay đổi thành từng mệnh đề, mỗi mệnh đề một cặp số + tên chi tiết của nó.
+    Ngăn bởi dấu câu / từ nối (và, rồi, sau đó, cùng lúc...) / số thứ tự '1.' '2)'. Đoạn không có từ nối mà chứa nhiều
+    cặp: tên đứng TRƯỚC số ('đoạn đỉnh 30→31 thân 334→333') thì cắt sau mỗi cặp, đứng SAU số ('đổi 30 thành 31 ở
+    đoạn đỉnh đổi 334 thành 333 ở thân') thì cắt trước cặp kế tiếp."""
+    s_all = re.sub(r"(?<=\d),(?=\d)", ".", req_norm or "")
+    out: List[str] = []
+    for seg in _CONNECTOR_RE.split(s_all):
+        seg = (seg or "").strip()
+        spans = [m.span() for m in _PAIR_SPAN_RE.finditer(seg)]
+        # Số thứ tự của dòng kế tiếp dính vào cuối ('... ở đoạn đỉnh 2' trong '1. ... 2. ...')
+        tail = re.search(r"(?:^|\s)\d{1,2}$", seg)
+        if tail and (not spans or spans[-1][1] <= tail.start()):
+            seg = seg[: tail.start()].strip()
+            spans = [m.span() for m in _PAIR_SPAN_RE.finditer(seg)]
+        if not seg:
+            continue
+        if len(spans) <= 1:
+            out.append(seg)
+            continue
+        lead = _LEAD_VERBS_RE.sub(" ", seg[: spans[0][0]]).strip()
+        suffix_style = not lead
+        prev = 0
+        for i in range(1, len(spans)):
+            cut = spans[i][0] if suffix_style else spans[i - 1][1]
+            out.append(seg[prev:cut].strip())
+            prev = cut
+        out.append(seg[prev:].strip())
+    return [c for c in out if c]
+
+
+def _clauses_for_pair(req_norm: str, old: float, new: float) -> List[str]:
+    """MỌI mệnh đề chứa cặp số này (một cặp có thể lặp lại cho nhiều chi tiết)."""
+    clauses = _split_request_clauses(req_norm)
+    o_re = rf"(?<![\d.]){re.escape(f'{old:g}')}(?![\d.])"
+    n_re = rf"(?<![\d.]){re.escape(f'{new:g}')}(?![\d.])"
+    pat = re.compile(rf"{o_re}.*?{n_re}")
+    pat_rev = re.compile(rf"{n_re}\s*(?:mm)?\s*\(\s*(?:dang|hien|cu|truoc|old|current)[^)]*?{o_re}")
+    hits = [c for c in clauses if pat.search(c) or pat_rev.search(c)]
+    if hits:
+        return hits
+    return [req_norm] if len(clauses) <= 1 else []
+
+
 def _clause_for_pair(req_norm: str, old: float, new: float) -> str:
-    clauses = [c.strip() for c in re.split(r"[,;]|\bva\b|\bdong thoi\b", req_norm) if c.strip()]
-    pat = re.compile(rf"(?<![\d.]){re.escape(f'{old:g}')}(?![\d.]).*?(?<![\d.]){re.escape(f'{new:g}')}(?![\d.])")
+    clauses = _split_request_clauses(req_norm)
+    o_re = rf"(?<![\d.]){re.escape(f'{old:g}')}(?![\d.])"
+    n_re = rf"(?<![\d.]){re.escape(f'{new:g}')}(?![\d.])"
+    pat = re.compile(rf"{o_re}.*?{n_re}")
+    # "31 (đang 30)": số mới đứng trước số cũ
+    pat_rev = re.compile(rf"{n_re}\s*(?:mm)?\s*\(\s*(?:dang|hien|cu|truoc|old|current)[^)]*?{o_re}")
     for c in clauses:
-        if pat.search(c.replace(",", ".")):
+        cc = re.sub(r"(?<=\d),(?=\d)", ".", c)
+        if pat.search(cc) or pat_rev.search(cc):
             return c
     return req_norm if len(clauses) <= 1 else ""
 
@@ -1129,10 +1365,13 @@ def focus_for_request(
         for p in und.get("parts") or [] if p.get("name")
     }
     focus: Dict[float, Set[str]] = {}
+    # Cùng một cặp số có thể nêu ở NHIỀU mệnh đề cho nhiều chi tiết khác nhau ("đổi 30 thành 31 ở đoạn đỉnh, đổi 30
+    # thành 31 ở vị trí định vị..."): khoanh vùng theo TỪNG mệnh đề rồi gộp, không chỉ mệnh đề đầu tiên.
+    jobs: List[tuple] = []
     for pair in _extract_pairs(request_text):
-        clause = _clause_for_pair(req_norm, pair["old"], pair["new"])
-        if not clause:
-            continue
+        clauses = _clauses_for_pair(req_norm, pair["old"], pair["new"])
+        jobs.extend((pair, c) for c in clauses)
+    for pair, clause in jobs:
         # Giá trị HIỆN TẠI (bản sửa đang mở có thể khác bản gốc AI đã quan sát; handle không đổi)
         cands = [
             d for d in und.get("dimensions") or []
@@ -1148,14 +1387,35 @@ def focus_for_request(
             cands = [d for d in cands if d.get("kind") in ("diameter", "radius")] or cands
         if not cands:
             continue
+        # "TẤT CẢ / toàn bộ / mọi ... 1.5 thành 1": người dùng muốn đổi mọi chỗ cùng loại kích thước (vd mọi độ dày tấm 1.5),
+        # không chỉ một chi tiết khớp tên nhất. Lọc theo loại kích thước câu nêu (độ dày / chiều cao / ...), không theo tên.
+        if re.search(r"\b(?:tat\s*ca|toan\s*bo|moi|het\s*thay|all)\b", clause):
+            kind_roots = []
+            if re.search(r"\b(?:do\s*day|chieu\s*day|be\s*day|day|vat\s*lieu|sat\s*tam|ton|ly)\b", clause):
+                kind_roots = ["day"]
+            elif re.search(r"\bchieu\s*cao|\bcao\b", clause):
+                kind_roots = ["cao"]
+            elif re.search(r"\bchieu\s*dai|\bdai\b", clause):
+                kind_roots = ["dai"]
+            elif re.search(r"\bchieu\s*rong|\brong\b|\bngang\b", clause):
+                kind_roots = ["rong", "ngang"]
+            sel = [d for d in cands
+                   if not kind_roots or any(re.search(rf"\b{k}\b", _norm(d.get("feature") or "")) for k in kind_roots)]
+            if sel:
+                focus.setdefault(pair["old"], set()).update(d["handle"] for d in sel)
+                continue
         # Ưu tiên khớp theo đặc trưng (vd "tấm đế"); không có thì theo tên chi tiết (vd "móc" -> mọi kích thước của móc)
         feat_score = {d["handle"]: _mentions(clause, [d.get("feature") or ""] + list(d.get("keywords") or [])) for d in cands}
         best = max(feat_score.values() or [0])
         if best:
-            focus[pair["old"]] = {h for h, s in feat_score.items() if s == best}
+            top = {h for h, s in feat_score.items() if s == best}
+            # Hòa điểm: đặc trưng có TÊN khớp trọn câu thắng đặc trưng chỉ khớp qua từ khóa
+            # ("khoảng cách tâm lỗ" ≠ "khoảng cách tâm lỗ giữa" dù tên sau có từ khóa giống tên trước)
+            by_name = {d["handle"] for d in cands if d["handle"] in top and _mentions(clause, [d.get("feature") or ""]) == best}
+            focus.setdefault(pair["old"], set()).update(by_name or top)
             continue
         part_score = {d["handle"]: _mentions(clause, parts_alias.get(d.get("part") or "", [d.get("part") or ""])) for d in cands}
         best = max(part_score.values() or [0])
         if best:
-            focus[pair["old"]] = {h for h, s in part_score.items() if s == best}
+            focus.setdefault(pair["old"], set()).update(h for h, s in part_score.items() if s == best)
     return focus

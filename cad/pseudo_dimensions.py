@@ -530,4 +530,13 @@ def normalize_document(doc: Any) -> Dict[str, Any]:
         report["dimensions"] += made
         report["layouts"].append({"layout": layout.name, "views": [(c["s"], len(c["entities"])) for c in clusters],
                                   "dimensions": made, "moved": moved})
+    if not report["dimensions"]:
+        # Kích thước vẽ rời ngay trong bản vẽ (đã Explode / file sinh từ phần mềm khác): dựng lại tại chỗ
+        try:
+            from cad.loose_dimensions import normalize_loose
+            loose = normalize_loose(doc)
+            report["dimensions"] += loose.get("dimensions", 0)
+            report["layouts"].extend(loose.get("layouts", []))
+        except Exception:
+            pass
     return report

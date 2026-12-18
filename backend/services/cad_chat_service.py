@@ -21,6 +21,20 @@ def _norm_vn(text: str) -> str:
 
 
 def _extract_pairs(text: str) -> List[Dict[str, float]]:
+    """Cặp 'cũ -> mới' trong yêu cầu: dùng CHUNG bộ đọc với bước lập kế hoạch sửa (mọi cách viết: thành / lên / còn /
+    -> / => / thay A bằng B / 'B (đang A)' / AxB thành MxN) để khoanh vùng và sửa luôn khớp nhau."""
+    try:
+        from backend.services.dwg_constraint_solver import parse_explicit_transitions
+
+        out: List[Dict[str, float]] = []
+        for t in parse_explicit_transitions(text):
+            p = {"old": float(t["old"]), "new": float(t["new"])}
+            if not any(abs(q["old"] - p["old"]) < 1e-6 and abs(q["new"] - p["new"]) < 1e-6 for q in out):
+                out.append(p)
+        if out:
+            return out
+    except Exception:
+        logger.debug("Shared transition parser failed; falling back", exc_info=True)
     pairs: List[Dict[str, float]] = []
     for m in re.finditer(
         r"(?:(?:từ|tu)\s*)?(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*(?:thành|thanh|lên|len|xuống|xuong|sang|->|➔|→|đến|den)\s*(\d+(?:[.,]\d+)?)",
@@ -273,7 +287,7 @@ def _dimension_index_impl(document_id: str, base_revision_id: Optional[str] = No
     """Every DIMENSION of the source drawing grouped by sheet frame (value -> count), cached per source file.
     Gives the chat AI the real numbers on the drawing so it never invents a dimension that does not exist."""
     folder = storage.folder(document_id)
-    src = folder / "converted" / "original.dxf"
+    src = storage.source_dxf(document_id)
     tag = "original"
     rev_id = re.sub(r"[^0-9a-fA-F]", "", str(base_revision_id or ""))
     if rev_id and (folder / "revisions" / rev_id / "modified.dxf").is_file():
@@ -283,7 +297,7 @@ def _dimension_index_impl(document_id: str, base_revision_id: Optional[str] = No
         return {"sheets": [], "all_values": []}
     st = src.stat()
     key = f"{st.st_size}:{int(st.st_mtime)}"
-    cache = folder / f"chat-dims-v2-{tag}.json"
+    cache = folder / f"chat-dims-v3-{tag}.json"
     if cache.is_file():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))
@@ -310,6 +324,19 @@ def _dimension_index_impl(document_id: str, base_revision_id: Optional[str] = No
         except Exception:
             continue
         dtype = d.dimtype & 7
+        # Số GHI trên bản vẽ = độ dài nét vẽ × DIMLFAC (hình chiếu tỉ lệ 1:10 vẽ 120 nhưng ghi 1200), làm tròn theo DIMDEC
+        try:
+            st_d = doc.dimstyles.get(d.dxf.get("dimstyle", "Standard"))
+            ov_d = d.override()
+            if dtype not in (2, 5):
+                lv_d = ov_d.get("dimlfac")
+                lf_d = float(lv_d if lv_d is not None else (st_d.dxf.get("dimlfac", 1.0) if st_d is not None else 1.0)) or 1.0
+                m = m * lf_d
+            dv_d = ov_d.get("dimdec")
+            dec_d = int(dv_d if dv_d is not None else (st_d.dxf.get("dimdec", 4) if st_d is not None else 4))
+            m = round(m, max(0, min(dec_d, 4)))
+        except Exception:
+            m = round(m, 4)
         txt = str(d.dxf.get("text", "") or "")
         shown = _fmt_val(m) if (not txt or "<>" in txt) else ""
         if txt and "<>" in txt:
@@ -430,7 +457,17 @@ def describe_impact(
             new = _fnum(ue.get("new_measurement"))
             if h and new is not None and old is not None and old != new:
                 changes[h] = (old, new)
-    pairs = [(round(p["old"], 3), round(p["new"], 3)) for p in _extract_pairs(request)]
+        # Đổi bằng cách DỜI lỗ/rãnh (bước lỗ...) không có lệnh sửa kích thước: số mới nằm ở phần kiểm chứng của kế hoạch
+        batch = plan.get("autocad_edit_batch") or {}
+        for v in list(batch.get("dimension_verifications") or []) + list(batch.get("soft_dimension_verifications") or []):
+            h = str(v.get("handle") or "").upper()
+            if not h or h in changes:
+                continue
+            old = _fnum(before.get(h)) if before.get(h) is not None else _fnum(v.get("before_measurement"))
+            new = _fnum(v.get("expected_measurement"))
+            if new is not None and old is not None and abs(old - new) > 1e-6:
+                changes[h] = (old, new)
+    pairs =[(round(p["old"], 3), round(p["new"], 3)) for p in _extract_pairs(request)]
 
     def _is_direct(old: Optional[float], new: Optional[float]) -> bool:
         return any(old is not None and abs(old - a) <= 0.05 and abs((new or 0) - b) <= 0.05 for a, b in pairs)
@@ -526,7 +563,7 @@ def _drawing_facts_impl(document_id: str, base_revision_id: Optional[str] = None
     """Dữ kiện đọc thẳng từ file CAD theo từng tờ, để chat trả lời mọi câu hỏi về bản vẽ:
     toàn bộ chữ / ghi chú / khung tên, lỗ tròn (đường kính -> số lượng), kích thước có dung sai, bảng kê vật tư."""
     folder = storage.folder(document_id)
-    src = folder / "converted" / "original.dxf"
+    src = storage.source_dxf(document_id)
     tag = "original"
     rev_id = re.sub(r"[^0-9a-fA-F]", "", str(base_revision_id or ""))
     if rev_id and (folder / "revisions" / rev_id / "modified.dxf").is_file():
@@ -640,7 +677,13 @@ def _drawing_facts_impl(document_id: str, base_revision_id: Optional[str] = None
             tol_on = bool(ov.get("dimtol", 0)) if ov else False
             has_tol = tol_on or "±" in txt or "\\S" in str(dm.dxf.get("text", "")) or re.search(r"[+-]\d*\.?\d+\s*/", txt)
             if has_tol:
-                meas = _fmt_val(float(dm.get_measurement()))
+                try:
+                    lv_t = dm.override().get("dimlfac")
+                    st_t = doc.dimstyles.get(dm.dxf.get("dimstyle", "Standard"))
+                    lf_t = float(lv_t if lv_t is not None else (st_t.dxf.get("dimlfac", 1.0) if st_t is not None else 1.0)) or 1.0
+                except Exception:
+                    lf_t = 1.0
+                meas = _fmt_val(round(float(dm.get_measurement()) * ((dm.dimtype & 7) not in (2, 5) and lf_t or 1.0), 3))
                 shown = txt.replace("<>", meas) if txt else meas
                 if tol_on and ov:
                     shown += f" (+{_fmt_val(float(ov.get('dimtp', 0) or 0))}/-{_fmt_val(float(ov.get('dimtm', 0) or 0))})"
@@ -739,6 +782,25 @@ def _latest_revision_summary(document_id: str, revision_id: Optional[str] = None
         ),
         "anh_huong_theo_chi_tiet": _safe_impact_text(document_id, str(rev.get("id") or ""))
         if (best[1].parent / "modified.dxf").is_file() else None,
+        "ket_qua_tu_ra_soat": _safe_review(document_id, str(rev.get("id") or ""))
+        if (best[1].parent / "modified.dxf").is_file() else None,
+    }
+
+
+def _safe_review(document_id: str, revision_id: str) -> Optional[Dict[str, Any]]:
+    """Kết quả AI tự rà soát bản sửa (sót chỗ, chưa đổi, đổi ngoài ý) kèm lệnh sửa tiếp nếu có."""
+    try:
+        from backend.services.revision_review_service import review_revision
+        rv = review_revision(document_id, revision_id) or {}
+    except Exception:
+        return None
+    if rv.get("skipped"):
+        return None
+    return {
+        "dat": bool(rv.get("ok")),
+        "van_de": [str(i.get("text") or "") for i in (rv.get("issues") or [])][:8],
+        "lenh_sua_tiep": [str(i.get("fix_request")) for i in (rv.get("issues") or []) if i.get("fix_request")][:5],
+        "ghi_chu": [str(n) for n in (rv.get("notes") or [])][:5],
     }
 
 
@@ -823,6 +885,13 @@ _AGENT_SYSTEM = (
     "Khi bản đang mở là một bản sửa và người dùng muốn giữ/khôi phục một kích thước đã bị đổi kéo theo (vd chân 9 bị "
     "thành 7.5, muốn giữ 9), tạo edit_request trên bản đang mở: 'đổi 7.5 thành 9 ở <tên đặc trưng>' và nói rõ hệ quả "
     "(phần tổng sẽ tăng tương ứng).\n"
+    "ban_sua.ket_qua_tu_ra_soat là kết quả AI tự kiểm tra bản sửa so với yêu cầu (van_de = chỗ sót / chưa đổi / đổi "
+    "ngoài ý; lenh_sua_tiep = lệnh sửa bù đề xuất). Khi người dùng nói bản sửa chưa đúng, 'sửa tiếp', 'làm lại', "
+    "'còn sót', hãy dựa vào van_de để giải thích ngắn và dùng lenh_sua_tiep (nếu có) làm edit_request; nếu không có "
+    "lệnh sửa bù thì hỏi lại người dùng muốn sửa chỗ nào và đổi thành bao nhiêu.\n"
+    "Một tin nhắn có thể chứa NHIỀU câu hỏi hoặc NHIỀU yêu cầu sửa: trả lời đủ từng câu hỏi theo thứ tự (gạch đầu "
+    "dòng), và gộp mọi cặp sửa vào cùng một edit_request (cách nhau dấu phẩy, mỗi cặp kèm 'ở <tên đặc trưng>'). "
+    "Yêu cầu tương đối ('dài thêm 100', 'ngắn lại 15', 'cao lên 500') phải quy ra số cũ trên bản vẽ và số mới.\n"
     "ban_sua.kich_thuoc_da_doi_so_voi_ban_goc liệt kê các kích thước thật sự đã đổi trong bản sửa (vd '14 -> 16' là "
     "kích thước tổng/bao đi theo); dùng nó để trả lời về bản sửa.\n"
     "QUAN TRỌNG: số hiện tại của một chi tiết là số trong kich_thuoc_dang_ghi của bản đang mở. Nếu bản đang mở là "
@@ -972,7 +1041,10 @@ def _agent_result_to_response(
         missing = [p for p in pairs if known and not any(abs(p["old"] - v) <= 0.05 for v in known)]
         said_nums = [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", user_said or "")]
         # Mỗi số MỚI phải do chính người dùng nói ra; AI tự thêm thay đổi -> chỉ đề xuất, chờ người dùng bấm xác nhận
-        unsaid = [p for p in pairs if user_said and not any(abs(p["new"] - v) <= 1e-6 for v in said_nums)]
+        # Yêu cầu tương đối ("ngắn lại 15", "dài thêm 100"): số mới không có trong câu nhưng ĐỘ CHÊNH đúng bằng số đã nói
+        relative = bool(re.search(r"\b(?:them|bot|lai|ra|di|len|xuong|tang|giam|hon)\b", _norm_vn(user_said or "")))
+        unsaid = [p for p in pairs if user_said and not any(
+            abs(p["new"] - v) <= 1e-6 or (relative and abs(abs(p["new"] - p["old"]) - v) <= 1e-6) for v in said_nums)]
         if pairs and not missing and not unsaid:
             return {"reply": reply, "action": "run_request", "suggested_request": edit_req, "options": []}
         if missing:
@@ -1077,6 +1149,14 @@ def handle_document_chat(
     c_info = _primary_conflict_info(conflicts)
     req_pairs = _extract_pairs(req_cur)
     msg_pairs = _extract_pairs(msg)
+
+    # 00) Hỏi giờ / ngày tháng / thời tiết - nhiệt độ: trả lời ngay, không đụng tới bản vẽ
+    if not msg_pairs:
+        from backend.services.chat_world_info import answer as _world_answer
+
+        world = _world_answer(msg)
+        if world:
+            return {"reply": world, "action": "reply_only", "suggested_request": "", "options": []}
 
     # 0) "Liệt kê các chi tiết trong file" -> trả lời từ bản đồ AI đã quan sát (nhanh, không đụng tới lệnh sửa)
     if not msg_pairs and _asks_information(msg_norm) and _LIST_PARTS_RE.search(msg_norm) \

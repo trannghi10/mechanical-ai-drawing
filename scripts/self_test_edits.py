@@ -69,6 +69,29 @@ def _run_via_server(server: str, doc_id: str, request: str) -> dict:
                  {"confirmed_dependencies": [], "author_name": "AI tự kiểm tra"})
 
 
+SELF_TEST_AUTHOR = "AI tự kiểm tra"
+
+
+def _prune_self_test_revisions(folder: Path, keep: int) -> None:
+    """Mỗi bản sửa thử là cả một bộ DWG/DXF (vài trăm MB): chỉ giữ `keep` bản gần nhất, không đụng bản của người dùng
+    và không xoá bản nào đang làm nền cho bản sửa khác."""
+    import shutil
+    revs, bases = [], set()
+    for rj in (folder / "revisions").glob("*/revision.json"):
+        try:
+            j = json.loads(rj.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if j.get("base_revision_id"):
+            bases.add(str(j["base_revision_id"]))
+        if j.get("author_name") == SELF_TEST_AUTHOR:
+            revs.append((rj.stat().st_mtime, rj.parent))
+    revs.sort(reverse=True)
+    for _, d in revs[keep:]:
+        if d.name not in bases:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("document_id")
@@ -77,6 +100,8 @@ def main() -> int:
     ap.add_argument("--request", action="append", help="chạy yêu cầu tự viết thay vì tự sinh")
     ap.add_argument("--server", default="http://127.0.0.1:8765",
                     help="chạy qua server web y như người dùng bấm (mặc định); '' = gọi thẳng trong tiến trình")
+    ap.add_argument("--keep", type=int, default=8,
+                    help="số bản sửa thử gần nhất của AI giữ lại cho mỗi bản vẽ (bản cũ hơn tự xoá để ổ đĩa không đầy)")
     args = ap.parse_args()
     try:
         from dotenv import load_dotenv
@@ -129,6 +154,7 @@ def main() -> int:
     out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     passed = sum(1 for r in report if r["ok"])
     print(f"\n{passed}/{len(report)} ca đạt. Báo cáo: {out}")
+    _prune_self_test_revisions(storage.folder(doc_id), max(args.keep, len(report)))
     return 0 if passed == len(report) else 1
 
 

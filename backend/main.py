@@ -2404,13 +2404,13 @@ if __name__ == "__main__":
 
     # Tự động giải phóng cổng 8765 nếu có tiến trình cũ đang chiếm giữ
     try:
-        out = subprocess.check_output('netstat -ano', shell=True).decode()
+        out = subprocess.check_output('netstat -ano', shell=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).decode()
         current_pid = str(os.getpid())
         for line in out.splitlines():
             if ':8765 ' in line and 'LISTENING' in line:
                 pid = line.strip().split()[-1]
                 if pid != current_pid and pid != '0':
-                    subprocess.run(f'taskkill /F /PID {pid}', shell=True, capture_output=True)
+                    subprocess.run(f'taskkill /F /PID {pid}', shell=True, capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                     time.sleep(0.5)
     except Exception:
         pass
@@ -2426,7 +2426,10 @@ if __name__ == "__main__":
                 time.sleep(0.5)
         webbrowser.open("http://127.0.0.1:8765/")
 
-    threading.Thread(target=_open, daemon=True).start()
+    # Chỉ mở trình duyệt khi người dùng tự khởi động (CAD_OPEN_BROWSER=0 khi khởi động lại tự động / kiểm thử),
+    # tránh mỗi lần khởi động lại lại bật thêm một tab mới.
+    if os.environ.get("CAD_OPEN_BROWSER", "1") != "0":
+        threading.Thread(target=_open, daemon=True).start()
     print("===================================================")
     print("  Mechanical AI Drawing is running at:")
     print("  http://127.0.0.1:8765/")

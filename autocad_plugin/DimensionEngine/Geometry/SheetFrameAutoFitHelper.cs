@@ -40,12 +40,44 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             }
         }
 
+        /// <summary>Khung bao của mọi đối tượng trước khi sửa: để chỉ căn chỉnh / giãn khung theo phần hình TO RA do lần sửa,
+        /// không theo nét vốn đã nằm sát/ngoài khung từ bản vẽ gốc (nếu không, mọi lần sửa nhỏ đều dời hình chiếu).</summary>
+        public static Dictionary<ObjectId, Extents3d> CaptureExtents(Transaction tr, BlockTableRecord msp)
+        {
+            var map = new Dictionary<ObjectId, Extents3d>();
+            foreach (ObjectId objId in msp)
+            {
+                try
+                {
+                    if (objId.IsErased) continue;
+                    if (tr.GetObject(objId, OpenMode.ForRead) is not Entity ent || ent.IsErased || ent.Bounds == null) continue;
+                    map[objId] = GetTightEntityExtents(ent);
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        private static Extents3d? UnionInitial(IEnumerable<Entity> ents, IDictionary<ObjectId, Extents3d> initial, HashSet<ObjectId>? only)
+        {
+            Extents3d? acc = null;
+            foreach (var e in ents)
+            {
+                if (only != null && !only.Contains(e.ObjectId)) continue;
+                if (!initial.TryGetValue(e.ObjectId, out var x)) continue;
+                if (acc == null) acc = x;
+                else { var a = acc.Value; a.AddExtents(x); acc = a; }
+            }
+            return acc;
+        }
+
         public static void FitAndExpandFrames(
             Database db,
             BlockTableRecord msp,
             Transaction tr,
             HashSet<ObjectId> modifiedIds,
-            EditBatchResult result)
+            EditBatchResult result,
+            IDictionary<ObjectId, Extents3d>? initialExtents = null)
         {
             if (modifiedIds == null || modifiedIds.Count == 0) return;
 
@@ -81,8 +113,37 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
             foreach (var frame in modifiedFrames)
             {
+                // Phần hình to ra do lần sửa (so với trước khi sửa), theo từng phía. Không có dữ liệu trước sửa -> không giới hạn.
+                double capL = double.MaxValue, capR = double.MaxValue, capB = double.MaxValue, capT = double.MaxValue;
+                Extents3d? preAll = null, preMod = null;
+                if (initialExtents != null)
+                {
+                    preAll = UnionInitial(frame.ContentEntities, initialExtents, null);
+                    var nowAll = ComputeEntityGroupExtents(tr, frame.ContentEntities, null);
+                    if (preAll.HasValue && nowAll.HasValue)
+                    {
+                        var a = preAll.Value; var n = nowAll.Value;
+                        capL = Math.Max(0.0, a.MinPoint.X - n.MinPoint.X);
+                        capR = Math.Max(0.0, n.MaxPoint.X - a.MaxPoint.X);
+                        capB = Math.Max(0.0, a.MinPoint.Y - n.MinPoint.Y);
+                        capT = Math.Max(0.0, n.MaxPoint.Y - a.MaxPoint.Y);
+                        preMod = UnionInitial(frame.ContentEntities, initialExtents, modifiedIds);
+                        var nowMod = ComputeEntityGroupExtents(tr, frame.ContentEntities, modifiedIds);
+                        if (preMod.HasValue && nowMod.HasValue)
+                        {
+                            var pm = preMod.Value; var nm = nowMod.Value;
+                            capL = Math.Max(capL, pm.MinPoint.X - nm.MinPoint.X);
+                            capR = Math.Max(capR, nm.MaxPoint.X - pm.MaxPoint.X);
+                            capB = Math.Max(capB, pm.MinPoint.Y - nm.MinPoint.Y);
+                            capT = Math.Max(capT, nm.MaxPoint.Y - pm.MaxPoint.Y);
+                        }
+                    }
+                    // Hình không to ra phía nào: bản vẽ gốc vốn sát khung thì giữ nguyên, không dời hình chiếu / giãn khung
+                    if (capL <= 1.0 && capR <= 1.0 && capB <= 1.0 && capT <= 1.0) continue;
+                }
+
                 // Pha 0: Giải phóng va chạm nội bộ giữa chi tiết/kích thước 2D bị kéo dài với khối 3D isometric đứng bên phải trên cùng tờ
-                SeparateCollidingRightSubViews(tr, frame, modifiedIds);
+                SeparateCollidingRightSubViews(tr, frame, modifiedIds, initialExtents);
 
                 var contentExtNullable = ComputeEntityGroupExtents(tr, frame.ContentEntities, null);
                 if (!contentExtNullable.HasValue) continue;
@@ -120,6 +181,26 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 double overRight = Math.Max(revOverlapRight, Math.Max(contentExt.MaxPoint.X - safeWallMaxX, modExt.MaxPoint.X - safeModMaxX));
                 double overBot = Math.Max(0.0, Math.Max(safeWallMinY - contentExt.MinPoint.Y, safeModMinY - modExt.MinPoint.Y));
                 double overTop = Math.Max(bomOverTop, Math.Max(contentExt.MaxPoint.Y - safeWallMaxY, modExt.MaxPoint.Y - safeModMaxY));
+                // Bản gốc vốn đã nằm sát/lấn vùng lề bao nhiêu thì chấp nhận bấy nhiêu: chỉ xử lý phần lấn MỚI do lần sửa
+                double preOverLeft = 0.0, preOverRight = 0.0, preOverBot = 0.0, preOverTop = 0.0;
+                if (preAll.HasValue)
+                {
+                    var a0 = preAll.Value;
+                    var m0 = preMod ?? a0;
+                    preOverLeft = Math.Max(0.0, Math.Max(safeWallMinX - a0.MinPoint.X, safeModMinX - m0.MinPoint.X));
+                    preOverRight = Math.Max(0.0, Math.Max(a0.MaxPoint.X - safeWallMaxX, m0.MaxPoint.X - safeModMaxX));
+                    preOverBot = Math.Max(0.0, Math.Max(safeWallMinY - a0.MinPoint.Y, safeModMinY - m0.MinPoint.Y));
+                    preOverTop = Math.Max(0.0, Math.Max(a0.MaxPoint.Y - safeWallMaxY, m0.MaxPoint.Y - safeModMaxY));
+                    if (initialExtents != null)
+                    {
+                        var (_, preBomOver) = ComputeTopKeepOutMetricsY(tr, frame, modifiedIds, wallPadX, wallPadY, modPadY, initialExtents);
+                        preOverTop = Math.Max(preOverTop, preBomOver);
+                    }
+                }
+                overLeft = Math.Min(Math.Max(0.0, overLeft - preOverLeft), capL);
+                overRight = Math.Min(Math.Max(0.0, overRight - preOverRight), capR);
+                overBot = Math.Min(Math.Max(0.0, overBot - preOverBot), capB);
+                overTop = Math.Min(Math.Max(0.0, overTop - preOverTop), capT);
 
                 if (overLeft <= 1.0 && overRight <= 1.0 && overBot <= 1.0 && overTop <= 1.0)
                     continue;
@@ -133,25 +214,21 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 double shiftX = 0.0;
                 if (overLeft > 1.0 && slackRight > 1.0)
                 {
-                    double bonusCenter = Math.Max(0.0, Math.Min(35.0, (slackRight - overLeft) * 0.35));
-                    shiftX = Math.Min(slackRight, overLeft + bonusCenter);
+                    shiftX = Math.Min(slackRight, overLeft);
                 }
                 else if (overRight > 1.0 && slackLeft > 1.0)
                 {
-                    double bonusCenter = Math.Max(0.0, Math.Min(35.0, (slackLeft - overRight) * 0.35));
-                    shiftX = -Math.Min(slackLeft, overRight + bonusCenter);
+                    shiftX = -Math.Min(slackLeft, overRight);
                 }
 
                 double shiftY = 0.0;
                 if (overBot > 1.0 && slackTop > 1.0)
                 {
-                    double bonusCenter = Math.Max(0.0, Math.Min(25.0, (slackTop - overBot) * 0.30));
-                    shiftY = Math.Min(slackTop, overBot + bonusCenter);
+                    shiftY = Math.Min(slackTop, overBot);
                 }
                 else if (overTop > 1.0 && slackBot > 1.0)
                 {
-                    double bonusCenter = Math.Max(0.0, Math.Min(25.0, (slackBot - overTop) * 0.30));
-                    shiftY = -Math.Min(slackBot, overTop + bonusCenter);
+                    shiftY = -Math.Min(slackBot, overTop);
                 }
 
                 if (Math.Abs(shiftX) > 0.5 || Math.Abs(shiftY) > 0.5)
@@ -170,6 +247,11 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 double remRight = Math.Max(revOverlapRight, Math.Max(contentExt.MaxPoint.X - safeWallMaxX, modExt.MaxPoint.X - safeModMaxX));
                 double remBot = Math.Max(0.0, Math.Max(safeWallMinY - contentExt.MinPoint.Y, safeModMinY - modExt.MinPoint.Y));
                 double remTop = Math.Max(bomRemTop, Math.Max(contentExt.MaxPoint.Y - safeWallMaxY, modExt.MaxPoint.Y - safeModMaxY));
+                // Phần còn thiếu sau khi dời = phần lấn MỚI (đã giới hạn theo phần hình to ra) trừ lượng đã dời
+                remLeft = Math.Min(remLeft, Math.Max(0.0, overLeft - Math.Max(0.0, shiftX)));
+                remRight = Math.Min(remRight, Math.Max(0.0, overRight - Math.Max(0.0, -shiftX)));
+                remBot = Math.Min(remBot, Math.Max(0.0, overBot - Math.Max(0.0, shiftY)));
+                remTop = Math.Min(remTop, Math.Max(0.0, overTop - Math.Max(0.0, -shiftY)));
 
                 double expandX = 0.0;
                 double expandY = 0.0;
@@ -265,7 +347,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             HashSet<ObjectId> modifiedIds,
             double padX,
             double wallPadY,
-            double modPadY)
+            double modPadY,
+            IDictionary<ObjectId, Extents3d>? initialOnly = null)
         {
             if (frame.BomTableBoxes.Count == 0) return (double.MaxValue, 0.0);
 
@@ -274,11 +357,20 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             foreach (var ent in frame.ContentEntities)
             {
                 if (ent == null || ent.IsErased || ent.Bounds == null) continue;
-                var ext = ent is Dimension dim
-                    ? RevisionMarkingHelper.GetTightDimTextBounds(tr, dim)
-                    : ent.GeometricExtents;
-                if (ent is Dimension d && TryGetDimAnchorBox(d, out var anc))
-                    ext.AddExtents(anc);
+                Extents3d ext;
+                if (initialOnly != null)
+                {
+                    // Trạng thái TRƯỚC khi sửa: đo phần vốn đã nằm trong vùng bảng kê ở bản gốc
+                    if (!initialOnly.TryGetValue(ent.ObjectId, out ext)) continue;
+                }
+                else
+                {
+                    ext = ent is Dimension dim
+                        ? RevisionMarkingHelper.GetTightDimTextBounds(tr, dim)
+                        : ent.GeometricExtents;
+                    if (ent is Dimension d && TryGetDimAnchorBox(d, out var anc))
+                        ext.AddExtents(anc);
+                }
 
                 double reqPad = modifiedIds.Contains(ent.ObjectId) ? Math.Max(wallPadY, modPadY * 0.75) : wallPadY * 1.15;
                 foreach (var box in frame.BomTableBoxes)
@@ -317,7 +409,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
         private static void SeparateCollidingRightSubViews(
             Transaction tr,
             SheetFrameInfo frame,
-            HashSet<ObjectId> modifiedIds)
+            HashSet<ObjectId> modifiedIds,
+            IDictionary<ObjectId, Extents3d>? initialExtents = null)
         {
             double innerW = Math.Max(100.0, frame.InnerExt.MaxPoint.X - frame.InnerExt.MinPoint.X);
             double desiredGap = Math.Clamp(innerW * 0.011, 26.0, 40.0);
@@ -327,6 +420,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             {
                 if (ent is not BlockReference blk || blk.IsErased || blk.Bounds == null) continue;
                 if (frame.BorderBlocks.Contains(blk)) continue;
+                // Khối vừa bị kéo giãn trong lần sửa là chính hình chiếu đang sửa (thân khung vẽ bằng khối), không phải
+                // khối 3D phụ đứng cạnh: không được đẩy nó ra khỏi kích thước của nó.
+                if (modifiedIds.Contains(blk.ObjectId)) continue;
                 var be = blk.GeometricExtents;
                 double bw = be.MaxPoint.X - be.MinPoint.X;
                 double bh = be.MaxPoint.Y - be.MinPoint.Y;
@@ -468,11 +564,24 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     if (ee.MinPoint.X >= blkExt.MinPoint.X + bw * 0.42)
                         continue;
 
+                    // Chồng lấn đã có sẵn từ bản gốc (vd kích thước của chính hình chiếu nằm trên khối) không phải do lần
+                    // sửa gây ra: chỉ đẩy phần chồng lấn MỚI phát sinh.
+                    double? preMaxX = null;
+                    double blkShiftX = 0.0;
+                    if (initialExtents != null && initialExtents.TryGetValue(ent.ObjectId, out var preEe))
+                        preMaxX = preEe.MaxPoint.X;
+                    if (initialExtents != null && initialExtents.TryGetValue(blk.ObjectId, out var preBlk))
+                        blkShiftX = blkExt.MinPoint.X - preBlk.MinPoint.X;
                     foreach (var sb in subBoxes)
                     {
                         if (ee.MaxPoint.Y < sb.MinPoint.Y - 12.0 || ee.MinPoint.Y > sb.MaxPoint.Y + 12.0)
                             continue;
                         double overlapNeed = (ee.MaxPoint.X + desiredGap) - sb.MinPoint.X;
+                        if (preMaxX.HasValue)
+                        {
+                            double needBefore = (preMaxX.Value + desiredGap) - (sb.MinPoint.X - blkShiftX);
+                            if (needBefore > 0.0) overlapNeed -= needBefore;
+                        }
                         if (overlapNeed > pushDx) pushDx = overlapNeed;
                     }
                 }

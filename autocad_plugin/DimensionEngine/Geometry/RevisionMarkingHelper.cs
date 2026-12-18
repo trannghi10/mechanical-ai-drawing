@@ -104,6 +104,33 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 }
             }
 
+            // Khung GOM NHÓM (người vẽ kẻ 1 hình chữ nhật bao quanh 2+ tờ rời nhau): không phải 1 tờ. Bỏ khung gom, giữ từng tờ bên
+            // trong — nếu không, bước lọc khung lồng phía dưới bỏ mất các tờ con và chỉ tờ đầu tiên được ghi bảng sửa đổi.
+            if (sheetBoxes.Count > 2)
+            {
+                bool Contains(Extents3d o, Extents3d i) =>
+                    o.MinPoint.X <= i.MinPoint.X + 10.0 && o.MaxPoint.X >= i.MaxPoint.X - 10.0 &&
+                    o.MinPoint.Y <= i.MinPoint.Y + 10.0 && o.MaxPoint.Y >= i.MaxPoint.Y - 10.0;
+                bool Disjoint(Extents3d p, Extents3d q) =>
+                    p.MaxPoint.X <= q.MinPoint.X + 1.0 || q.MaxPoint.X <= p.MinPoint.X + 1.0 ||
+                    p.MaxPoint.Y <= q.MinPoint.Y + 1.0 || q.MaxPoint.Y <= p.MinPoint.Y + 1.0;
+                double Area(Extents3d e) => (e.MaxPoint.X - e.MinPoint.X) * (e.MaxPoint.Y - e.MinPoint.Y);
+                // Chỉ coi là tờ con khi bên trong có bảng sửa đổi / khung tên riêng (2 hình chiếu đóng khung trong CÙNG 1 tờ thì không)
+                var hdrPts = allTexts
+                    .Where(t => { string low = t.Raw.ToLowerInvariant(); return low.Contains("nội dung chỉnh sửa") || low.Contains("noi dung chinh sua"); })
+                    .Select(t => MidPt(t.Ext)).ToList();
+                var groupBoxes = new List<Extents3d>();
+                foreach (var ob in sheetBoxes)
+                {
+                    var inner = sheetBoxes.Where(ib => Area(ib) < Area(ob) * 0.7 && Contains(ob, ib) &&
+                                                       hdrPts.Any(p => IsInside(p, ib, 2.0))).ToList();
+                    bool twoSheets = inner.Any(p => inner.Any(q => Disjoint(p, q) && Area(q) >= Area(p) * 0.5 && Area(p) >= Area(q) * 0.5));
+                    if (twoSheets) groupBoxes.Add(ob);
+                }
+                if (groupBoxes.Count > 0)
+                    sheetBoxes = sheetBoxes.Where(b => !groupBoxes.Any(g => Math.Abs(Area(g) - Area(b)) < 1e-6 && g.MinPoint.DistanceTo(b.MinPoint) < 1e-6)).ToList();
+            }
+
             // Loại bỏ các khung con / khung lồng bên trong 1 tờ bản vẽ đơn lẻ (kể cả khung phụ trong & khung mép 95% của BlockReference) để không ghi trùng 2 lần rev
             if (sheetBoxes.Count > 1)
             {
@@ -235,7 +262,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 // Bước 1: Tìm bảng lịch sử sửa đổi & ghi đúng số lần sửa thống nhất toàn file (forcedNextRev)
                 string revNum = UpdateRevisionHistoryTable(
                     db, msp, tr, sheetExt, scaleH, summaryNote, author, dateStr, redColor, unicodeStyleId,
-                    allTexts, allLines, allTables, modifiedIds, allObsBoxes, forbiddenZones, forcedNextRev);
+                    allTexts, allLines, allTables, modifiedIds, allObsBoxes, forbiddenZones, forcedNextRev, allCurves);
 
                 if (string.IsNullOrEmpty(revNum))
                 {
@@ -329,8 +356,11 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 }
 
                 // Only match true revision bubbles enclosing an existing 01..09 revision label
+                // Khung MText rộng hơn chữ thật ("02" trong khung rộng 17 đặt lệch về một phía): nhận cả khi tâm bong bóng nằm
+                // trong khung chữ, không chỉ khi tâm khung chữ gần tâm bong bóng.
                 var matchedLbl = revNumTexts
-                    .Where(t => MidPt(t.Ext).DistanceTo(center) <= Math.Max(rx * 0.85, 6.0))
+                    .Where(t => MidPt(t.Ext).DistanceTo(center) <= Math.Max(rx * 0.85, 6.0) ||
+                                (IsInside(center, t.Ext, Math.Min(rx, 2.0)) && (t.Ext.MaxPoint.Y - t.Ext.MinPoint.Y) <= ry * 3.0))
                     .OrderBy(t => MidPt(t.Ext).DistanceTo(center))
                     .FirstOrDefault();
                 if (matchedLbl.Ent == null) continue;
@@ -354,10 +384,11 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             {
                 borderSamples.Sort((a, b) => a.Rx.CompareTo(b.Rx));
                 var med = borderSamples[borderSamples.Count / 2];
-                // Interior callout bubbles in engineering frames are 1.5x the small border tick ovals
-                double rx = SafeClamp(med.Rx * 1.5, 4.5, 58.0);
-                double ry = SafeClamp(med.Ry * 1.5, 2.8, 34.0);
-                double th = SafeClamp(med.TextH * 1.5, 2.5, 42.0);
+                // Bong bóng trên hình vẽ cùng cỡ bong bóng trong bảng sửa đổi (bản vẽ thật: "02" cạnh số cũ và "02" trong bảng
+                // đều rộng ~9.5); phóng to 1.5 lần làm bong bóng mới to lệch hẳn so với các bong bóng có sẵn.
+                double rx = SafeClamp(med.Rx, 3.5, 58.0);
+                double ry = SafeClamp(med.Ry, 2.0, 34.0);
+                double th = SafeClamp(med.TextH, 1.8, 42.0);
                 return (rx, ry, th);
             }
 
@@ -609,7 +640,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             HashSet<ObjectId> modifiedIds,
             List<Extents3d> allObsBoxes,
             List<Extents3d> forbiddenZones,
-            string? forcedNextRev = null)
+            string? forcedNextRev = null,
+            List<(Curve Ent, Extents3d Ext)>? allCurves = null)
         {
             // A. Bảng native ACAD_TABLE
             foreach (var tbl in allTables)
@@ -955,7 +987,72 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             double newRowBotY = newRowTopY - rowH;
             double rowMidY = (newRowTopY + newRowBotY) * 0.5;
 
+            // Bảng đã kín (dòng mới phải kẻ thêm) mà ngay dưới bảng là hình vẽ / kích thước: kẻ xuống sẽ ĐÈ lên hình. Khi đó ghi
+            // sang bảng nối tiếp sát bên trái (chép hàng tiêu đề + 1 dòng mới, cùng cao độ với bảng cũ) nếu chỗ đó trống.
+            double dxShift = 0.0;
+            bool continuationTable = false;
+            double hdrTopY = tableVLines
+                .Select(l => Math.Max(l.StartPoint.Y, l.EndPoint.Y))
+                .Where(y => y > hdrY)
+                .DefaultIfEmpty(hdrBotY + rowH)
+                .Max();
             if (!hasExistingEmptySlot)
+            {
+                double tblW = tblRightX - tblLeftX;
+                int belowHits = CountAreaHits(tblLeftX, newRowBotY, tblRightX, newRowTopY, rowH, allTexts, allObsBoxes, allCurves, sheetExt);
+                if (belowHits > 0 && tblW > 1.0)
+                {
+                    double contBotY = hdrBotY - rowH;
+                    double cx0 = tblLeftX - tblW;
+                    bool insideSheet = cx0 >= sheetExt.MinPoint.X + 1.0 && contBotY >= sheetExt.MinPoint.Y + 1.0;
+                    int leftHits = insideSheet
+                        ? CountAreaHits(cx0, contBotY, tblLeftX, hdrTopY, rowH, allTexts, allObsBoxes, allCurves, sheetExt)
+                        : int.MaxValue;
+                    if (leftHits < belowHits)
+                    {
+                        continuationTable = true;
+                        dxShift = -tblW;
+                        newRowTopY = hdrBotY;
+                        newRowBotY = contBotY;
+                        rowMidY = (newRowTopY + newRowBotY) * 0.5;
+                    }
+                }
+            }
+
+            if (continuationTable)
+            {
+                // Khung bảng nối tiếp: 3 đường ngang (đỉnh tiêu đề, đáy tiêu đề, đáy dòng mới) + vách cột như bảng cũ
+                foreach (double yy in new[] { hdrTopY, hdrBotY, newRowBotY })
+                {
+                    var hl = new Line(new Point3d(tblLeftX + dxShift, yy, 0), new Point3d(tblRightX + dxShift, yy, 0)) { Color = redColor, Layer = layer };
+                    msp.AppendEntity(hl);
+                    tr.AddNewlyCreatedDBObject(hl, true);
+                    modifiedIds.Add(hl.ObjectId);
+                }
+                foreach (double colX in distinctColXs)
+                {
+                    var vl = new Line(new Point3d(colX + dxShift, hdrTopY, 0), new Point3d(colX + dxShift, newRowBotY, 0)) { Color = redColor, Layer = layer };
+                    msp.AppendEntity(vl);
+                    tr.AddNewlyCreatedDBObject(vl, true);
+                    modifiedIds.Add(vl.ObjectId);
+                }
+                // Chép chữ hàng tiêu đề ("Lần | Nội dung chỉnh sửa | Người sửa | Ngày sửa")
+                var disp = Matrix3d.Displacement(new Vector3d(dxShift, 0, 0));
+                foreach (var ht in hdrRow)
+                {
+                    double hx = MidPt(ht.Ext).X, hyMid = MidPt(ht.Ext).Y;
+                    if (hx < tblLeftX - 1.0 || hx > tblRightX + 1.0) continue;
+                    if (hyMid < hdrBotY - 0.5 || hyMid > hdrTopY + 0.5) continue;
+                    if (ht.Ent.GetTransformedCopy(disp) is Entity hc)
+                    {
+                        hc.Color = redColor;
+                        msp.AppendEntity(hc);
+                        tr.AddNewlyCreatedDBObject(hc, true);
+                        modifiedIds.Add(hc.ObjectId);
+                    }
+                }
+            }
+            else if (!hasExistingEmptySlot)
             {
                 foreach (var vl in tableVLines)
                 {
@@ -1068,32 +1165,104 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             }
             else
             {
-                AddTableCellMText(msp, tr, nextRevStr, (revMinX + revMaxX) * 0.5, rowMidY, revColW, rowH * 0.85, cellTextH, true, unicodeStyleId, layer, redColor, modifiedIds);
+                AddTableCellMText(msp, tr, nextRevStr, (revMinX + revMaxX) * 0.5 + dxShift, rowMidY, revColW, rowH * 0.85, cellTextH, true, unicodeStyleId, layer, redColor, modifiedIds);
             }
-            AddTableCellMText(msp, tr, revNote, descStartX, rowMidY, descColW, rowH * 0.86, cellTextH, false, unicodeStyleId, layer, redColor, modifiedIds);
+            AddTableCellMText(msp, tr, revNote, descStartX + dxShift, rowMidY, descColW, rowH * 0.86, cellTextH, false, unicodeStyleId, layer, redColor, modifiedIds);
             if (authHdr.Ent != null)
             {
                 bool authCentered = authDataSample.Ent == null;
                 double authX = authCentered ? (authMinX + authMaxX) * 0.5 : Math.Max(authMinX + 1.0, authDataSample.Ext.MinPoint.X);
                 double aW = authCentered ? authColW : Math.Max(16.0, authMaxX - authX - 2.0);
-                AddTableCellMText(msp, tr, author, authX, rowMidY, aW, rowH * 0.85, cellTextH, authCentered, unicodeStyleId, layer, redColor, modifiedIds);
+                AddTableCellMText(msp, tr, author, authX + dxShift, rowMidY, aW, rowH * 0.85, cellTextH, authCentered, unicodeStyleId, layer, redColor, modifiedIds);
             }
             if (dateHdr.Ent != null)
             {
                 bool dateCentered = dateDataSample.Ent == null;
                 double dateX = dateCentered ? (dateMinX + effectiveRightEdge) * 0.5 : Math.Max(dateMinX + 1.0, dateDataSample.Ext.MinPoint.X);
                 double dW = dateCentered ? dateColW : Math.Max(18.0, effectiveRightEdge - dateX - 1.5);
-                AddTableCellMText(msp, tr, dateStr, dateX, rowMidY, dW, rowH * 0.85, cellTextH, dateCentered, unicodeStyleId, layer, redColor, modifiedIds);
+                AddTableCellMText(msp, tr, dateStr, dateX + dxShift, rowMidY, dW, rowH * 0.85, cellTextH, dateCentered, unicodeStyleId, layer, redColor, modifiedIds);
             }
 
             // Khóa toàn bộ vùng bảng lịch sử sửa đổi vừa cập nhật để bong bóng (03) không bao giờ đè vào bảng
             var revTableBox = new Extents3d(
-                new Point3d(tblLeftX - scaleH * 0.5, newRowBotY - scaleH * 0.5, 0),
+                new Point3d(tblLeftX + Math.Min(0.0, dxShift) - scaleH * 0.5, newRowBotY - scaleH * 0.5, 0),
                 new Point3d(tblRightX + scaleH * 0.5, Math.Max(hdrY + rowH, distinctRowYs.Count > 0 ? distinctRowYs[0] : hdrY + rowH) + scaleH * 0.5, 0));
             allObsBoxes.Add(revTableBox);
             forbiddenZones.Add(revTableBox);
 
             return nextRevStr;
+        }
+
+        /// <summary>Số đối tượng bản vẽ (chữ, kích thước, nét hình) lấn vào vùng chữ nhật — co vào một chút để nét kẻ bảng nằm
+        /// đúng trên mép vùng không bị tính. 0 = trống, kẻ/ghi vào không đè lên gì.</summary>
+        private static int CountAreaHits(
+            double x0, double y0, double x1, double y1, double rowH,
+            List<(Entity Ent, string Raw, Extents3d Ext, double Height, ObjectId StyleId, string Layer)> allTexts,
+            List<Extents3d> allObsBoxes,
+            List<(Curve Ent, Extents3d Ext)>? allCurves,
+            Extents3d sheetExt)
+        {
+            double m = Math.Max(0.5, rowH * 0.15);
+            double ax = Math.Min(x0, x1) + m, bx = Math.Max(x0, x1) - m;
+            double ay = Math.Min(y0, y1) + m, by = Math.Max(y0, y1) - m;
+            if (bx <= ax || by <= ay) return 0;
+            bool Overlaps(Extents3d e) =>
+                !(e.MaxPoint.X < ax || e.MinPoint.X > bx || e.MaxPoint.Y < ay || e.MinPoint.Y > by);
+
+            int hits = 0;
+            foreach (var t in allTexts)
+            {
+                if (Overlaps(t.Ext)) hits++;
+            }
+            foreach (var ob in allObsBoxes)
+            {
+                if (Overlaps(ob)) hits++;
+            }
+            if (allCurves == null) return hits;
+            foreach (var (cv, ext) in allCurves)
+            {
+                if (cv == null || cv.IsErased || !Overlaps(ext)) continue;
+                try
+                {
+                    if (cv is Line ln)
+                    {
+                        if (SegmentHitsBox(ln.StartPoint, ln.EndPoint, ax, ay, bx, by)) hits++;
+                        continue;
+                    }
+                    double len = cv.GetDistanceAtParameter(cv.EndParam);
+                    double step = Math.Max(0.05, Math.Min(bx - ax, by - ay) / 4.0);
+                    int n = (int)Math.Min(4000, Math.Ceiling(len / step));
+                    Point3d prev = cv.StartPoint;
+                    for (int i = 1; i <= n; i++)
+                    {
+                        Point3d p = cv.GetPointAtDist(Math.Min(len, len * i / n));
+                        if (SegmentHitsBox(prev, p, ax, ay, bx, by)) { hits++; break; }
+                        prev = p;
+                    }
+                }
+                catch { }
+            }
+            return hits;
+        }
+
+        private static bool SegmentHitsBox(Point3d p, Point3d q, double ax, double ay, double bx, double by)
+        {
+            // Liang–Barsky: đoạn thẳng có đi qua hình chữ nhật [ax,bx]x[ay,by] không
+            double t0 = 0.0, t1 = 1.0, dx = q.X - p.X, dy = q.Y - p.Y;
+            double[] pp = { -dx, dx, -dy, dy };
+            double[] qq = { p.X - ax, bx - p.X, p.Y - ay, by - p.Y };
+            for (int i = 0; i < 4; i++)
+            {
+                if (Math.Abs(pp[i]) < 1e-12)
+                {
+                    if (qq[i] < 0) return false;
+                    continue;
+                }
+                double r = qq[i] / pp[i];
+                if (pp[i] < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+                else { if (r < t0) return false; if (r < t1) t1 = r; }
+            }
+            return true;
         }
 
         private static void AddTableCellMText(

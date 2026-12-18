@@ -1051,14 +1051,28 @@ def _should_skip_autonomous_zero_shot(request: str, semantic_intent: dict | None
     from bom.reader import normalized
     norm_req_lower = normalized(request or '').lower()
     # so khớp TRỌN TỪ: 'slot' chứa 'sl' nhưng không phải lệnh số lượng
-    if re.search(r'\b(?:so luong|sl|quantity|qty|khung ten|vat lieu|ngay ve|nguoi ve)\b', norm_req_lower):
+    if re.search(r'\b(?:so luong|sl|quantity|qty|khung ten|ngay ve|nguoi ve)\b', norm_req_lower):
+        return True
+    # "vật liệu" có thể là đổi TÊN vật liệu (SS400 -> SUS304: không phải sửa hình) hoặc đổi ĐỘ DÀY vật liệu
+    # ("sắt tấm 1.5 mm thành 1 mm", thường đi kèm thay đổi kích thước khác trong cùng câu): đổi số đo thì vẫn sửa hình.
+    dim_change = _has_numeric_dimension_change(norm_req_lower)
+    if re.search(r'\bvat lieu\b', norm_req_lower) and not dim_change:
         return True
     if semantic_intent and semantic_intent.get('category') in (
-        'bom_quantity', 'title_block', 'material', 'auto_layout',
+        'bom_quantity', 'title_block', 'auto_layout',
         'projection_detail', 'structural_fea', 'mechanism_cad',
     ):
         return True
+    if semantic_intent and semantic_intent.get('category') == 'material' and not dim_change:
+        return True
     return False
+
+
+def _has_numeric_dimension_change(norm_req_lower: str) -> bool:
+    """Câu có đổi SỐ ĐO ("1.5 mm thành 1mm", "724 thành 700", "dày 3 -> 2.5") — số đứng riêng, không dính chữ như mã
+    vật liệu SS400/SUS304."""
+    num = r'(?<![a-z0-9.,])\d+(?:[.,]\d+)?\s*(?:mm)?(?![a-z0-9])'
+    return bool(re.search(num + r'\s*(?:thanh|->|=>|sang|xuong con|len)\s*' + num, norm_req_lower))
 
 
 def _plan_change_entry(document_id,targets,request,clarifications=None,part_selection=None,document_reading=None,base_revision_id=None,author_name=None,author_username=None,author_role=None,notes=None,**kwargs):
@@ -1683,8 +1697,9 @@ def _try_autonomous_zero_shot_plan(document_id, targets, request, base_revision_
             return res
     except Exception as auto_err:
         from backend.services.gemini_http import is_overload_error
-        if is_overload_error(auto_err):
-            raise  # AI quá tải: dừng hẳn, không lập kế hoạch bằng bộ máy dự phòng
+        from backend.services.autonomous_dwg_pipeline import RequestValueNotFound
+        if is_overload_error(auto_err) or isinstance(auto_err, RequestValueNotFound):
+            raise  # AI quá tải / số cần đổi không có trên bản vẽ: dừng hẳn và báo người dùng, không đoán bằng bộ máy dự phòng
         LOG.warning('Autonomous Zero-Shot fallback deferred: %s', auto_err)
     return None
 

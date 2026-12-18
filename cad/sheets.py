@@ -9,7 +9,7 @@ from ezdxf.math import BoundingBox2d
 from cad.catalog import text_of, load_document
 import cad.renderer_patch
 
-SHEET_VERSION = 30
+SHEET_VERSION = 31
 
 _LEGEND_KEYWORDS = (
     'tc keo kich thuoc', 'tieu chuan keo kich thuoc',

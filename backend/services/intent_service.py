@@ -161,14 +161,18 @@ def extract_axis(text: str) -> str:
     s = strip_accents(normalize_mechanical_slang(text))
     if any(w in s for w in ('ban kinh', 'duong kinh', 'phi', 'uon cong', 'cung cong', 'radius', 'pcd', 'vanh ngoai', 'vanh trong', 'diameter')) or re.search(r'(?:\b[øo]|\br|\bd)\s*\d+', s):
         return 'duong_kinh'
-    if re.search(r'\b(?:do\s*day|chieu\s*day|day|be\s*day|thickness|gauge|t\s*=|t\d+|ton|tam|phoi\s*tam|thanh\s*ong|ly|dem)\b', s):
+    # Từ chỉ phương rõ ràng (dày / cao / dài / rộng) quyết định trước; tên vật liệu, chi tiết ("tấm", "tôn", "ống")
+    # chỉ là gợi ý độ dày khi câu không nêu phương nào ("tấm đế dài thêm 10" là chiều dài, không phải độ dày).
+    if re.search(r'\b(?:do\s*day|chieu\s*day|day|be\s*day|thickness|gauge|t\s*=|t\d+|ly|dem)\b', s):
         return 'day'
     if re.search(r'\b(?:doc|chieu\s*doc|cao|chieu\s*cao|ha|nang|thap|lun|chieu\s*dung|dung|than\s*doc|truc\s*y|height|tall|vertical)\b', s):
         return 'doc'
-    if re.search(r'\b(?:dai|chieu\s*dai|ke\s*dai|thu\s*ngan|cat\s*bot|length|long)\b', s):
+    if re.search(r'\b(?:dai|chieu\s*dai|ke\s*dai|thu\s*ngan|ngan|cat\s*bot|length|long)\b', s):
         return 'dai'
-    if re.search(r'\b(?:ngang|chieu\s*ngang|be\s*ngang|rong|chieu\s*rong|sau|chieu\s*sau|truc\s*x|width|wide|horizontal|depth)\b', s):
+    if re.search(r'\b(?:ngang|chieu\s*ngang|be\s*ngang|rong|hep|chieu\s*rong|sau|chieu\s*sau|truc\s*x|width|wide|horizontal|depth)\b', s):
         return 'ngang'
+    if re.search(r'\b(?:ton|tam|phoi\s*tam|thanh\s*ong)\b', s):
+        return 'day'
     return 'ngang'
 
 

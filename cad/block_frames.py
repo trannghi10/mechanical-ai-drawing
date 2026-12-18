@@ -329,7 +329,10 @@ def extract_sheet_title(sheet):
             r'Trục\s+[\w\s]+|Bản\s+mã\s+[\w\s]+|Cột\s+[\w\s]+|Dầm\s+[\w\s]+|Bích\s+[\w\s]+|Vỏ\s+[\w\s]+|Cánh\s+[\w\s]+|'
             r'Tay\s+nắm\s+[\w\s]+|Bản\s+lề\s+[\w\s]+|Xốp\s+[\w\s]+|Thùng\s+[\w\s]+|Pallet\s+[\w\s]+|Lót\s+[\w\s]+|Bìa\s+[\w\s]+|'
             r'Assembly\s+[\w\s]+|Part\s+[\w\s]+|Plate\s+[\w\s]+|Bracket\s+[\w\s]+|'
-            r'Cover\s+[\w\s]+|Shaft\s+[\w\s]+|Beam\s+[\w\s]+|Flange\s+[\w\s]+|Base\s+[\w\s]+|Frame\s+[\w\s]+)',
+            r'Cover\s+[\w\s]+|Shaft\s+[\w\s]+|Beam\s+[\w\s]+|Flange\s+[\w\s]+|Base\s+[\w\s]+|Frame\s+[\w\s]+)'
+            # Giữ số thập phân trong quy cách ("Bas sắt 2x25.6x45mm" không bị cắt thành "Bas sắt 2x25": các bas khác
+            # kích thước phải là các chi tiết khác nhau)
+            .replace(r'[\w\s]+', r'(?:[\w\s]|(?<=\d)[.,](?=\d))+'),
             re.I
         )
         for t in texts:

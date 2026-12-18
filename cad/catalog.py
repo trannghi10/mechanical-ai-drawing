@@ -116,6 +116,10 @@ def block_text(doc, name, seen=None):
     return result
 
 
+STANDARD_FASTENER_KEYWORDS = ('SCREW', 'BOLT', 'NUT', 'WASHER', 'PIN', 'CSK', 'EPIN', 'DOWEL', 'BEARING', 'SPRING', 'ORING', 'O-RING', 'VIT', 'BULONG', 'BU_LONG', 'DAI_OC', 'VONG_DEM', 'CHOT', 'BAC_LOT')
+TITLE_BLOCK_KEYWORDS = ('KHUNGTEN', 'KHUNG_TEN', 'BORDER', 'TITLE_BLOCK', 'TITLEBLOCK', 'KHUNG_BAN_VE')
+
+
 def discover(path):
     doc = load_document(str(path))
     items = []
@@ -168,8 +172,6 @@ def discover(path):
                         pass
                 
                 # Classify
-                STANDARD_FASTENER_KEYWORDS = ('SCREW', 'BOLT', 'NUT', 'WASHER', 'PIN', 'CSK', 'EPIN', 'DOWEL', 'BEARING', 'SPRING', 'ORING', 'O-RING', 'VIT', 'BULONG', 'BU_LONG', 'DAI_OC', 'VONG_DEM', 'CHOT', 'BAC_LOT')
-                TITLE_BLOCK_KEYWORDS = ('KHUNGTEN', 'KHUNG_TEN', 'BORDER', 'TITLE_BLOCK', 'TITLEBLOCK', 'KHUNG_BAN_VE')
 
                 if any(k in name_upper for k in TITLE_BLOCK_KEYWORDS):
                     category = 'annotation'

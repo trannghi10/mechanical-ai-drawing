@@ -339,6 +339,8 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     }
                 }
 
+                var initialExtents = SheetFrameAutoFitHelper.CaptureExtents(tr, msp);
+
                 // 0. Chụp toàn bộ điểm neo OSNAP của Dimension vào hình học gốc trước khi biến đổi
                 var scopeHandles = CollectAllScopeHandles(request);
                 var scopeEntities = new List<Entity>();
@@ -437,7 +439,8 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         db, tr, uEdit, modifiedIds, result.ChangeSummary, concentricState);
                     if (anchorBindings.Count > 0)
                     {
-                        DimensionAnchorBinder.RebindAndRecomputeDimensions(db, tr, anchorBindings, null);
+                        DimensionAnchorBinder.RebindAndRecomputeDimensions(db, tr,
+                            anchorBindings.Where(b => !concentricState.SolverPlacedDims.Contains(b.DimensionId)), null);
                     }
                 }
 
@@ -768,8 +771,16 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 if (anchorBindings.Count > 0 &&
                     (request.UniversalDimensionEdits.Count > 0 || request.Stretches.Count > 0 || request.RadialResizes.Count > 0))
                 {
+                    // Kích thước đã được phép dời lỗ/rãnh (0.7) tự dựng lại chân: neo lại vào điểm bắt CŨ sẽ trả số đo về
+                    // giá trị trước khi sửa (vd 184 -> 185 bị kéo về 184 khi đi chung lệnh kéo giãn khác).
+                    var isoDimHandles = new HashSet<string>(
+                        request.IsometricStretches.Where(o => !string.IsNullOrEmpty(o.DimHandle)).Select(o => o.DimHandle!),
+                        StringComparer.OrdinalIgnoreCase);
+                    var step2Bindings = anchorBindings
+                        .Where(b => !isoDimHandles.Contains(b.DimensionHandle) && !concentricState.SolverPlacedDims.Contains(b.DimensionId))
+                        .ToList();
                     var reboundHandles = DimensionAnchorBinder.RebindAndRecomputeDimensions(
-                        db, tr, anchorBindings, reboundDetails);
+                        db, tr, step2Bindings, reboundDetails);
                     foreach (var info in reboundDetails)
                     {
                         reboundSet.Add(info.Handle);
@@ -1274,7 +1285,7 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 }
 
                 // 3.4. Tự động cân chỉnh vị trí hình chiếu trong khung & giãn khung bản vẽ nếu chi tiết vượt khung an toàn
-                SheetFrameAutoFitHelper.FitAndExpandFrames(db, msp, tr, modifiedIds, result);
+                SheetFrameAutoFitHelper.FitAndExpandFrames(db, msp, tr, modifiedIds, result, initialExtents);
 
                 // 3.5. TỰ ĐỘNG GIÓNG THẲNG HÀNG NGANG CHỮ KÍCH THƯỚC SONG SONG (Parallel Dimension Text Alignment)
                 // Đảm bảo mọi cặp kích thước song song (ví dụ: 1006 và 1066/1070) luôn luôn nằm ngay ngắn ngang hàng nhau như bản vẽ gốc
@@ -1304,6 +1315,79 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 }
                 AnnotationCollisionAvoidance.Resolve(db, msp, tr, modifiedIds, lockedTextIds, rigidUnchangedDimIds);
 
+                // 3.65. Chân kích thước bám theo đường cong (cung bị kéo) có thể trượt vài phần nghìn mm -> số hiện "30.997"
+                // thay vì "31" người dùng yêu cầu. Kích thước nào lệch số đích < 0.02mm thì chỉnh chân cho đúng số đích.
+                {
+                    var targetVals = new List<double>();
+                    foreach (var u in request.UniversalDimensionEdits) targetVals.Add(u.NewMeasurement);
+                    foreach (var v in request.DimensionVerifications) targetVals.Add(v.ExpectedMeasurement);
+                    var targetByHandle = new Dictionary<string, (double Val, string Mode)>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var u in request.UniversalDimensionEdits)
+                        if (!string.IsNullOrEmpty(u.TargetDimHandle)) targetByHandle[u.TargetDimHandle] = (u.NewMeasurement, (u.AnchorMode ?? "center").ToLowerInvariant());
+                    // Xét cả kích thước bị dời chân khi neo lại (không nằm trong modifiedIds) cho nhánh trả số cũ
+                    var fixScan = new HashSet<ObjectId>(modifiedIds);
+                    foreach (var kid in initialDimMeasurements.Keys) fixScan.Add(kid);
+                    foreach (var modId in fixScan)
+                    {
+                        try
+                        {
+                            if (tr.GetObject(modId, OpenMode.ForRead) is not Dimension dSnap || dSnap.IsErased) continue;
+                            if (dSnap is not RotatedDimension && dSnap is not AlignedDimension) continue;
+                            if (!initialDimMeasurements.TryGetValue(modId, out double mInit)) continue;
+                            double mNow = dSnap.Measurement;
+                            if (Math.Abs(mNow - mInit) > 0.05 && !modifiedIds.Contains(modId)) continue;
+                            string hh = dSnap.Handle.ToString();
+                            double best = double.NaN;
+                            string mode = "xline1";
+                            bool isTarget = targetByHandle.TryGetValue(hh, out var tv);
+                            if (Math.Abs(mNow - mInit) <= 0.05)
+                            {
+                                // Kích thước ngang/dọc KHÔNG được yêu cầu đổi nhưng trôi vài phần nghìn mm (30 -> 30.016)
+                                // do chân bám đường bị kéo: trả về đúng số cũ.
+                                if (isTarget || dSnap is not RotatedDimension) continue;
+                                if (Math.Abs(mNow - mInit) <= 1e-4 || Math.Abs(mNow - mInit) >= 0.02) continue;
+                                best = mInit;
+                            }
+                            else if (isTarget) { best = tv.Val; mode = tv.Mode; }
+                            else
+                            {
+                                foreach (double t in targetVals)
+                                    if (Math.Abs(t - mInit) > 0.05 && (double.IsNaN(best) || Math.Abs(t - mNow) < Math.Abs(best - mNow))) best = t;
+                            }
+                            if (double.IsNaN(best)) continue;
+                            double err = best - mNow;
+                            if (Math.Abs(err) <= 1e-4 || Math.Abs(err) >= 0.02) continue;
+                            double lfac = Math.Abs(dSnap.Dimlfac) > 1e-9 ? Math.Abs(dSnap.Dimlfac) : 1.0;
+                            double corr = err / lfac;
+                            Point3d p1, p2;
+                            Vector3d dir;
+                            if (dSnap is RotatedDimension r0)
+                            {
+                                p1 = r0.XLine1Point; p2 = r0.XLine2Point;
+                                dir = new Vector3d(Math.Cos(r0.Rotation), Math.Sin(r0.Rotation), 0);
+                            }
+                            else
+                            {
+                                var a0 = (AlignedDimension)dSnap;
+                                p1 = a0.XLine1Point; p2 = a0.XLine2Point;
+                                var dv = p2 - p1;
+                                if (dv.Length < 1e-9) continue;
+                                dir = dv.GetNormal();
+                            }
+                            double sgn = (p2 - p1).DotProduct(dir) >= 0 ? 1.0 : -1.0;
+                            // Dời chân phía đang chuyển động (xline1 = chân 1 cố định -> dời chân 2, và ngược lại)
+                            if (mode == "xline2") p1 = p1 - dir * (sgn * corr);
+                            else if (mode == "center") { p2 = p2 + dir * (sgn * corr * 0.5); p1 = p1 - dir * (sgn * corr * 0.5); }
+                            else p2 = p2 + dir * (sgn * corr);
+                            if (!dSnap.IsWriteEnabled) dSnap.UpgradeOpen();
+                            if (dSnap is RotatedDimension r1) { r1.XLine1Point = p1; r1.XLine2Point = p2; }
+                            else { var a1 = (AlignedDimension)dSnap; a1.XLine1Point = p1; a1.XLine2Point = p2; }
+                            dSnap.RecomputeDimensionBlock(true);
+                        }
+                        catch { }
+                    }
+                }
+
                 // 3.7. Số mới có phần lẻ (3 -> 3.5) mà kiểu kích thước chỉ hiện số nguyên: AutoCAD làm tròn thành "4".
                 // Tăng số chữ số thập phân của riêng kích thước đã đổi cho tới khi hiện đúng số (tối đa 3 chữ số).
                 foreach (var modId in modifiedIds)
@@ -1316,10 +1400,13 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         double mv = dDec.Measurement;
                         if (dDec is LineAngularDimension2 || dDec is Point3AngularDimension) continue;
                         int dec = dDec.Dimdec;
-                        if (Math.Abs(mv - Math.Round(mv, dec)) <= 1e-4) continue;
+                        // Sai số hình học vài phần nghìn (30.997 thay vì 31) KHÔNG phải số người dùng đặt: chỉ thêm chữ số
+                        // thập phân khi số mới thật sự có phần lẻ (3 -> 3.5), dung sai 0.005mm
+                        const double geomTol = 0.005;
+                        if (Math.Abs(mv - Math.Round(mv, dec)) <= geomTol) continue;
                         int need = dec;
-                        while (need < 3 && Math.Abs(mv - Math.Round(mv, need)) > 1e-4) need++;
-                        if (Math.Abs(mv - Math.Round(mv, need)) > 1e-4) continue; // số lẻ do sai số hình học, không phải số người dùng đặt
+                        while (need < 3 && Math.Abs(mv - Math.Round(mv, need)) > geomTol) need++;
+                        if (Math.Abs(mv - Math.Round(mv, need)) > geomTol) continue; // số lẻ do sai số hình học, không phải số người dùng đặt
                         if (!dDec.IsWriteEnabled) dDec.UpgradeOpen();
                         dDec.Dimdec = need;
                         dDec.RecomputeDimensionBlock(true);
@@ -1341,6 +1428,20 @@ namespace AIDWGEditor.DimensionEngine.Editor
                                 $"không khớp số đo mục tiêu ({ver.ExpectedMeasurement:F2}mm, lệch {diff:F3}mm). " +
                                 $"Giao dịch bị huỷ tự động để bảo toàn bản vẽ gốc.");
                         }
+                    }
+                }
+
+                // 4.9. Kích thước người vẽ GHI TAY một số khác nét vẽ (nét 3 nhưng ghi "1.5"): hình đã kéo theo đúng tỉ lệ,
+                // giờ ghi số mới người dùng yêu cầu (bước làm sạch chữ ghi đè phía trên đã xóa số cũ).
+                foreach (var uEdit in request.UniversalDimensionEdits)
+                {
+                    if (string.IsNullOrWhiteSpace(uEdit.NewTextOverride)) continue;
+                    if (!TryGetObjectId(db, uEdit.TargetDimHandle, out ObjectId otId)) continue;
+                    if (tr.GetObject(otId, OpenMode.ForWrite) is Dimension otDim && !otDim.IsErased)
+                    {
+                        otDim.DimensionText = uEdit.NewTextOverride;
+                        otDim.RecordGraphicsModified(true);
+                        modifiedIds.Add(otId);
                     }
                 }
 
