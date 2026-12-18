@@ -7644,6 +7644,145 @@ def _plan_feature_position_moves(
     logger.info("Feature-position edits: %s -> dời %d đối tượng lỗ/rãnh", handled, len(moves))
 
 
+def _plan_iso_closed_body_stretch(
+    sheet_ents: List[Tuple[str, Any, Tuple[float, float, float, float]]],
+    valid_legs: List[Any],
+    dy_iso: float,
+    in_callout: Any,
+) -> List[Dict[str, Any]]:
+    """Hình trục đo của một THÂN KÍN: đầu dưới (hoặc trên) các cạnh đứng nối với nét đáy chạy ngang qua nhiều cạnh.
+
+    Trả về các lệnh co giãn: mỗi cụm nét liền nhau chứa cạnh đứng -> một đường cắt ngang giữa chiều cao cạnh đứng, mọi nét
+    của cụm nằm phía bên kia đường cắt dời theo (nét cắt ngang đường cắt thì kéo giãn). Trả về [] nếu không phải thân kín.
+    """
+    import math
+
+    curve_types = {"LINE", "ARC", "ELLIPSE", "SPLINE", "LWPOLYLINE", "POLYLINE"}
+    leg_handles = {x[0] for g, *_ in valid_legs for x in g}
+    by_handle = {eh: (ent, bb) for eh, ent, bb in sheet_ents}
+
+    def _ends(ent: Any) -> List[Tuple[float, float]]:
+        try:
+            tp = ent.dxftype()
+            if tp == "LINE":
+                return [(float(ent.dxf.start.x), float(ent.dxf.start.y)), (float(ent.dxf.end.x), float(ent.dxf.end.y))]
+            if tp == "ARC":
+                return [(float(p.x), float(p.y)) for p in (ent.start_point, ent.end_point)]
+            if tp == "ELLIPSE":
+                return [(float(p.x), float(p.y)) for p in (ent.start_point, ent.end_point)]
+            if tp == "LWPOLYLINE":
+                pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+                return [pts[0], pts[-1]] if pts else []
+            if tp == "SPLINE":
+                pts = list(ent.fit_points) or list(ent.control_points)
+                return [(float(pts[0][0]), float(pts[0][1])), (float(pts[-1][0]), float(pts[-1][1]))] if pts else []
+        except Exception:
+            return []
+        return []
+
+    # Thân kín: ít nhất 2 nhóm cạnh đứng có đầu mút phía co giãn chạm một nét rộng hơn hẳn nhóm (nét đáy/nắp nối các cạnh)
+    closed_groups = 0
+    for g, gx0, gx1, gy0, gy1, ymid, is_down in valid_legs:
+        foot_y = gy0 if is_down else gy1
+        feet = [(x[1], foot_y) for x in g]
+        hit = False
+        for eh, ent, bb in sheet_ents:
+            if eh in leg_handles or ent.dxftype() not in curve_types:
+                continue
+            if (bb[2] - bb[0]) <= (gx1 - gx0) + 32.0:
+                continue
+            for ex, ey in _ends(ent):
+                if any(math.hypot(ex - fx, ey - fy) <= 2.0 for fx, fy in feet):
+                    hit = True
+                    break
+            if hit:
+                break
+        if hit:
+            closed_groups += 1
+    if closed_groups < 2:
+        return []
+
+    # Cụm nét liền nhau (hộp bao chạm nhau) chứa các cạnh đứng
+    curves = [(eh, ent, bb) for eh, ent, bb in sheet_ents if ent.dxftype() in curve_types and not in_callout(bb)]
+    n = len(curves)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    pad = 1.5
+    order = sorted(range(n), key=lambda i: curves[i][2][0])
+    for a_i, i in enumerate(order):
+        bi = curves[i][2]
+        for j in order[a_i + 1:]:
+            bj = curves[j][2]
+            if bj[0] > bi[2] + pad:
+                break
+            if not (bi[3] + pad < bj[1] or bj[3] + pad < bi[1]):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+
+    ops: List[Dict[str, Any]] = []
+    done_roots: set = set()
+    for g, gx0, gx1, gy0, gy1, ymid, is_down in valid_legs:
+        idx = next((k for k in range(n) if curves[k][0] == g[0][0]), None)
+        if idx is None:
+            continue
+        root = find(idx)
+        if root in done_roots:
+            continue
+        done_roots.add(root)
+        members = [k for k in range(n) if find(k) == root]
+        handles = [curves[k][0] for k in members]
+        cbx0 = min(curves[k][2][0] for k in members); cbx1 = max(curves[k][2][2] for k in members)
+        cby0 = min(curves[k][2][1] for k in members); cby1 = max(curves[k][2][3] for k in members)
+        # Lỗ/chi tiết nhỏ (tròn, block) nằm hẳn trong cụm cũng đi theo
+        for eh, ent, bb in sheet_ents:
+            if ent.dxftype() in ("CIRCLE", "INSERT") and eh not in handles and not in_callout(bb):
+                if bb[0] >= cbx0 and bb[2] <= cbx1 and bb[1] >= cby0 and bb[3] <= cby1:
+                    handles.append(eh)
+        # Đường cắt: giữa chiều cao chung của các cạnh đứng trong cụm
+        legs_here = [lg for lg in valid_legs if any(find(k) == root for k in range(n) if curves[k][0] == lg[0][0][0])]
+        cut_y = sum(lg[5] for lg in legs_here) / max(1, len(legs_here))
+        # Cắt ngang trên hình trục đo chỉ đúng khi KHÔNG cắt qua nét xiên nào (nét xiên bị dời 1 đầu sẽ sai góc 30°).
+        # Chọn đường cắt trong khoảng chung của các cạnh đứng, ở khe trống rộng nhất giữa các nét không đứng.
+        lo = max(lg[3] for lg in legs_here) + 1.0
+        hi = min(lg[4] for lg in legs_here) - 1.0
+        if hi > lo:
+            spans = []
+            for k in members:
+                eh_k, ent_k, bb_k = curves[k]
+                if eh_k in leg_handles:
+                    continue
+                if (bb_k[3] - bb_k[1]) > 0.5 and (bb_k[2] - bb_k[0]) > 0.18 * (bb_k[3] - bb_k[1]):
+                    spans.append((bb_k[1], bb_k[3]))
+            bounds = sorted({lo, hi} | {y for s in spans for y in s if lo < y < hi})
+            best = None
+            for y0, y1 in zip(bounds, bounds[1:]):
+                ym = (y0 + y1) * 0.5
+                crossing = sum(1 for s0, s1 in spans if s0 < ym < s1)
+                key = (crossing, -(y1 - y0))
+                if best is None or key < best[0]:
+                    best = (key, ym)
+            if best is not None:
+                cut_y = best[1]
+        down = sum(1 for lg in legs_here if lg[6]) * 2 >= len(legs_here)
+        ops.append(
+            {
+                "target_handles": handles,
+                "cut_origin": [round((cbx0 + cbx1) * 0.5, 3), round(cut_y, 3)],
+                "axis_vector": [0.0, -1.0 if down else 1.0],
+                "displacement": [0.0, round(float(-dy_iso if down else dy_iso), 4)],
+                "dim_handle": None,
+            }
+        )
+    return ops
+
+
 def _plan_isometric_stretches_across_sheets(
     doc: Any,
     msp: Any,
@@ -7829,7 +7968,19 @@ def _plan_isometric_stretches_across_sheets(
                 all_leg_lens = [x[5] for g, *_ in valid_legs for x in g if x[5] >= 150.0]
                 med_len = sorted(all_leg_lens)[len(all_leg_lens) // 2] if all_leg_lens else main_old * 0.8165
                 iso_scale = max(0.75, min(0.90, med_len / max(1.0, main_old)))
+                # Hình vẽ theo trục đo kiểu AutoCAD (isodraft) giữ NGUYÊN chiều dài thật của cạnh đứng: cạnh dài nhất ~ đúng
+                # số kích thước bị sửa (vd 727.6 cho cao 724) -> phải co đủ delta (24), không nhân hệ số chiếu 0.82..0.9.
+                max_leg = max((x[5] for g, *_ in valid_legs for x in g), default=0.0)
+                if main_old > 0 and 0.94 <= max_leg / main_old <= 1.08:
+                    iso_scale = 1.0
                 dy_iso = round(main_delta * iso_scale, 4)
+
+                # Thân hộp KÍN (tủ, thùng...): chân dưới các cạnh đứng nối liền bằng nét đáy (cạnh xiên/cung đáy). Nếu chỉ co
+                # cạnh đứng như chân ghế thì nét đáy nằm lại chỗ cũ -> hở nét. Khi đó dời CẢ CỤM hình phía dưới đường cắt.
+                body_op = _plan_iso_closed_body_stretch(sheet_ents, valid_legs, dy_iso, _in_callout)
+                if body_op:
+                    ops.extend(body_op)
+                    continue
 
                 for g, gx0, gx1, gy0, gy1, ymid, is_down in valid_legs:
                     leg_handles: List[str] = []
