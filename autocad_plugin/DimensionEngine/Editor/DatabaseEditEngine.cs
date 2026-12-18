@@ -338,6 +338,10 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         initialDimMeasurements[objId] = initDim.Measurement;
                     }
                 }
+                // Bóng đánh số lần sửa CŨ (elip/tròn nhỏ + số 1-3 ký tự bên trong): chụp vị trí để giữ nguyên sau khi sửa
+                var bubbleSnapshot = SnapshotRevisionBubbles(tr, msp);
+                // Chữ rời người vẽ chép đè khít lên chữ của kích thước: ghi nhớ cặp để chữ rời đi theo chữ kích thước
+                var dimTextTwins = SnapshotDimTextTwins(tr, msp);
 
                 var initialExtents = SheetFrameAutoFitHelper.CaptureExtents(tr, msp);
 
@@ -1445,6 +1449,21 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     }
                 }
 
+                // 4.95. Bóng sửa đổi cũ là lịch sử bản vẽ: số bên trong không được bị kéo/đẩy lệch khỏi vòng (vd "05" bị kéo
+                // lên 24mm ra ngoài elip khi kéo giãn). Vòng không đổi chỗ thì đặt số về đúng chỗ cũ, không tô đỏ.
+                RestoreRevisionBubbles(tr, bubbleSnapshot, modifiedIds);
+                FollowDimTextTwins(tr, dimTextTwins, modifiedIds);
+
+                // 4.96. Kích thước nào đổi số (kể cả đổi theo do hình kéo giãn, vd 717 -> 693) đều phải được tô đỏ như các chỗ
+                // đã sửa khác, để người duyệt thấy đủ, không tưởng là chưa đồng bộ.
+                foreach (var kv in initialDimMeasurements)
+                {
+                    if (modifiedIds.Contains(kv.Key) || kv.Key.IsErased) continue;
+                    if (tr.GetObject(kv.Key, OpenMode.ForRead) is Dimension dNow && !dNow.IsErased &&
+                        Math.Abs(dNow.Measurement - kv.Value) > 0.01)
+                        modifiedIds.Add(kv.Key);
+                }
+
                 // 5. Tự động vẽ Đám mây hiệu chỉnh (RevCloud), Vòng tròn đánh dấu lần sửa (Bubble) & ghi Bảng lịch sử sửa đổi
                 foreach (var rc in request.RevisionClouds)
                 {
@@ -1480,6 +1499,11 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         if (tr.GetObject(id, OpenMode.ForWrite) is Entity ent)
                         {
                             ent.Color = Color.FromColorIndex(ColorMethod.ByAci, 1);
+                            // Kiểu kích thước hay ghi cứng màu chữ (DIMCLRT = trắng): tô đỏ cả chữ số, nếu không số mới vẫn trắng
+                            if (ent is Dimension hDim)
+                            {
+                                try { hDim.Dimclrt = Color.FromColorIndex(ColorMethod.ByAci, 1); hDim.RecordGraphicsModified(true); } catch { }
+                            }
                         }
                     }
                 }
@@ -1496,6 +1520,169 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 result.Success = false;
                 result.Message = $"Lỗi cập nhật Database (Đã Abort an toàn): {ex.Message} @ {ex.TargetSite?.Name} | {ex.StackTrace}";
                 return result;
+            }
+        }
+
+        private sealed class BubbleSnap
+        {
+            public ObjectId ShapeId;
+            public Point3d ShapeCenter;
+            public ObjectId LabelId;
+            public Point3d LabelPos;
+        }
+
+        private static string PlainLabel(Entity e)
+        {
+            string raw = e is DBText t ? t.TextString : (e is MText m ? m.Contents : string.Empty);
+            return System.Text.RegularExpressions.Regex.Replace(raw ?? string.Empty, @"\\[A-Za-z][^;\\{}]*;|[{}]", "").Trim();
+        }
+
+        private static Point3d LabelAnchor(Entity e) => e is DBText t ? t.Position : (e is MText m ? m.Location : Point3d.Origin);
+
+        /// <summary>Elip/tròn nhỏ có đúng một chữ số/ký hiệu 1-3 ký tự nằm bên trong = bóng đánh số lần sửa.</summary>
+        private static List<BubbleSnap> SnapshotRevisionBubbles(Transaction tr, BlockTableRecord msp)
+        {
+            var shapes = new List<(ObjectId Id, Point3d C, double Rx, double Ry)>();
+            var labels = new List<(ObjectId Id, Point3d Mid, Point3d Anchor)>();
+            foreach (ObjectId id in msp)
+            {
+                try
+                {
+                    if (tr.GetObject(id, OpenMode.ForRead) is not Entity e || e.IsErased) continue;
+                    if (e is Ellipse el && el.MajorRadius >= 3.0 && el.MajorRadius <= 60.0 && Math.Abs(el.EndParam - el.StartParam) > 6.0)
+                        shapes.Add((id, el.Center, Math.Abs(el.MajorAxis.X) + Math.Abs(el.MinorAxis.X), Math.Abs(el.MajorAxis.Y) + Math.Abs(el.MinorAxis.Y)));
+                    else if (e is Circle c && c.Radius >= 3.0 && c.Radius <= 40.0)
+                        shapes.Add((id, c.Center, c.Radius, c.Radius));
+                    else if (e is DBText || e is MText)
+                    {
+                        string p = PlainLabel(e);
+                        if (p.Length < 1 || p.Length > 3) continue;
+                        Point3d mid;
+                        if (e is MText mt)
+                        {
+                            double aw = mt.ActualWidth, ah = mt.ActualHeight;
+                            Point3d o = mt.Location;
+                            double dx = mt.Attachment switch
+                            {
+                                AttachmentPoint.TopLeft or AttachmentPoint.MiddleLeft or AttachmentPoint.BottomLeft => aw * 0.5,
+                                AttachmentPoint.TopRight or AttachmentPoint.MiddleRight or AttachmentPoint.BottomRight => -aw * 0.5,
+                                _ => 0.0
+                            };
+                            double dy = mt.Attachment switch
+                            {
+                                AttachmentPoint.TopLeft or AttachmentPoint.TopCenter or AttachmentPoint.TopRight => -ah * 0.5,
+                                AttachmentPoint.BottomLeft or AttachmentPoint.BottomCenter or AttachmentPoint.BottomRight => ah * 0.5,
+                                _ => 0.0
+                            };
+                            mid = new Point3d(o.X + dx, o.Y + dy, 0);
+                        }
+                        else
+                        {
+                            var ex = e.GeometricExtents;
+                            mid = new Point3d((ex.MinPoint.X + ex.MaxPoint.X) * 0.5, (ex.MinPoint.Y + ex.MaxPoint.Y) * 0.5, 0);
+                        }
+                        labels.Add((id, mid, LabelAnchor(e)));
+                    }
+                }
+                catch { }
+            }
+            var snaps = new List<BubbleSnap>();
+            foreach (var lb in labels)
+            {
+                foreach (var sh in shapes)
+                {
+                    if (Math.Abs(lb.Mid.X - sh.C.X) <= sh.Rx * 0.8 && Math.Abs(lb.Mid.Y - sh.C.Y) <= sh.Ry * 0.8)
+                    {
+                        snaps.Add(new BubbleSnap { ShapeId = sh.Id, ShapeCenter = sh.C, LabelId = lb.Id, LabelPos = lb.Anchor });
+                        break;
+                    }
+                }
+            }
+            return snaps;
+        }
+
+        /// <summary>Điểm đặt chữ DBText: điểm căn lề nếu chữ căn giữa/phải, ngược lại điểm gốc.</summary>
+        private static Point3d TwinTextAnchor(DBText dt) =>
+            (dt.HorizontalMode != TextHorizontalMode.TextLeft || dt.VerticalMode != TextVerticalMode.TextBase) ? dt.AlignmentPoint : dt.Position;
+
+        private static List<(ObjectId DimId, Point3d DimTextPos, ObjectId TextId, Point3d TextPos)> SnapshotDimTextTwins(Transaction tr, BlockTableRecord msp)
+        {
+            var dims = new List<(ObjectId Id, Point3d P, double H)>();
+            var texts = new List<(ObjectId Id, Point3d P, double H)>();
+            foreach (ObjectId id in msp)
+            {
+                try
+                {
+                    var e = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                    if (e == null || e.IsErased) continue;
+                    if (e is Dimension d) dims.Add((id, d.TextPosition, Math.Max(0.5, d.Dimtxt * (d.Dimscale > 0 ? d.Dimscale : 1.0))));
+                    else if (e is MText mt && !string.IsNullOrWhiteSpace(mt.Contents)) texts.Add((id, mt.Location, mt.TextHeight));
+                    else if (e is DBText dt && !string.IsNullOrWhiteSpace(dt.TextString)) texts.Add((id, TwinTextAnchor(dt), dt.Height));
+                }
+                catch { }
+            }
+            var pairs = new List<(ObjectId, Point3d, ObjectId, Point3d)>();
+            foreach (var t in texts)
+            {
+                foreach (var d in dims)
+                {
+                    double tol = Math.Max(0.5, Math.Min(3.0, Math.Max(t.H, d.H) * 0.08));
+                    if (t.P.DistanceTo(d.P) <= tol)
+                    {
+                        pairs.Add((d.Id, d.P, t.Id, t.P));
+                        break;
+                    }
+                }
+            }
+            return pairs;
+        }
+
+        private static void FollowDimTextTwins(Transaction tr, List<(ObjectId DimId, Point3d DimTextPos, ObjectId TextId, Point3d TextPos)> twins, HashSet<ObjectId> modifiedIds)
+        {
+            foreach (var (dimId, dimPos0, txtId, txtPos0) in twins)
+            {
+                try
+                {
+                    if (dimId.IsErased || txtId.IsErased) continue;
+                    if (tr.GetObject(dimId, OpenMode.ForRead) is not Dimension d) continue;
+                    if (tr.GetObject(txtId, OpenMode.ForRead) is not Entity te) continue;
+                    Vector3d dimMove = d.TextPosition - dimPos0;
+                    Point3d tNow = te is MText m ? m.Location : TwinTextAnchor((DBText)te);
+                    Vector3d txtMove = tNow - txtPos0;
+                    if ((dimMove - txtMove).Length < 0.05) continue;
+                    te.UpgradeOpen();
+                    te.TransformBy(Matrix3d.Displacement(dimMove - txtMove));
+                    te.RecordGraphicsModified(true);
+                    if (modifiedIds.Contains(dimId)) modifiedIds.Add(txtId);
+                }
+                catch { }
+            }
+        }
+
+        private static void RestoreRevisionBubbles(Transaction tr, List<BubbleSnap> snaps, HashSet<ObjectId> modifiedIds)
+        {
+            foreach (var s in snaps)
+            {
+                try
+                {
+                    if (s.ShapeId.IsErased || s.LabelId.IsErased) continue;
+                    var shape = tr.GetObject(s.ShapeId, OpenMode.ForRead) as Entity;
+                    var label = tr.GetObject(s.LabelId, OpenMode.ForRead) as Entity;
+                    if (shape == null || label == null) continue;
+                    Point3d cNow = shape is Ellipse el ? el.Center : (shape is Circle c ? c.Center : s.ShapeCenter);
+                    Vector3d shapeMove = cNow - s.ShapeCenter;
+                    Vector3d labelMove = LabelAnchor(label) - s.LabelPos;
+                    if ((labelMove - shapeMove).Length < 0.05) continue; // cả bóng đi cùng nhau: đúng
+                    label.UpgradeOpen();
+                    label.TransformBy(Matrix3d.Displacement(shapeMove - labelMove));
+                    label.RecordGraphicsModified(true);
+                    if (shapeMove.Length < 0.05)
+                    {
+                        modifiedIds.Remove(s.LabelId);
+                        modifiedIds.Remove(s.ShapeId);
+                    }
+                }
+                catch { }
             }
         }
 
@@ -2962,6 +3149,11 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     return old.Replace(oldAsP, formattedNew, StringComparison.OrdinalIgnoreCase);
                 }
 
+                // Chữ có mã định dạng chen giữa (vd "\A1;721{\H18.9;±0.5}" so với "721%%P0.5"): chỉ thay đúng các CON SỐ đổi,
+                // giữ nguyên mã cỡ chữ / ngoặc — ghi đè cả chuỗi sẽ làm hỏng định dạng (thành "697%%P0.5}").
+                string? numSwap = ReplaceNumbersInFormattedText(old, oldTextOp, newTextOp ?? string.Empty);
+                if (numSwap != null) return numSwap;
+
                 // Paragraph-level match so editing 1 line inside multi-line formatted MText preserves other lines & font codes
                 var lines = System.Text.RegularExpressions.Regex.Split(old, @"(?<!\\)\\P");
                 string targetClean = StripMTextFormattingForMatch(oldTextOp);
@@ -2992,6 +3184,49 @@ namespace AIDWGEditor.DimensionEngine.Editor
             }
 
             return ReplacePreservingOuterMTextWrapper(old, formattedNew);
+        }
+
+        /// <summary>
+        /// Thay số trong chữ MText có mã định dạng khi chữ cũ/mới chỉ khác nhau ở các con số. Trả về null nếu không áp dụng được
+        /// (số lượng số khác nhau, phần chữ khác nhau, hay dãy số hiển thị trong chuỗi gốc không khớp chữ cũ).
+        /// </summary>
+        private static string? ReplaceNumbersInFormattedText(string raw, string oldText, string newText)
+        {
+            if (string.IsNullOrEmpty(raw) || string.IsNullOrEmpty(oldText)) return null;
+            var numRx = new System.Text.RegularExpressions.Regex(@"\d+(?:[.,]\d+)?");
+            static string Canon(string s) => (s ?? string.Empty)
+                .Replace("%%P", "±").Replace("%%p", "±").Replace("%%C", "Ø").Replace("%%c", "Ø").Replace("%%D", "°").Replace("%%d", "°")
+                .Replace("\\U+00B1", "±").Replace("\\U+2205", "Ø").Replace("\\U+00D8", "Ø").Replace("\\U+00B0", "°");
+            string oc = Canon(oldText), nc = Canon(newText);
+            var oNums = numRx.Matches(oc);
+            var nNums = numRx.Matches(nc);
+            if (oNums.Count == 0 || oNums.Count != nNums.Count) return null;
+            if (!string.Equals(numRx.Replace(oc, "#").Trim(), numRx.Replace(nc, "#").Trim(), StringComparison.OrdinalIgnoreCase)) return null;
+
+            // Vị trí các số HIỂN THỊ trong chuỗi gốc (bỏ qua số nằm trong mã định dạng \H18.9; \W0.8; \A1; \fArial|b0;...)
+            var codeRx = new System.Text.RegularExpressions.Regex(@"\\[A-Za-z][^;\\{}]*;|\\[LlOoKkNn~]|%%[A-Za-z]|\\U\+[0-9A-Fa-f]{4}");
+            var skip = new List<(int S, int E)>();
+            foreach (System.Text.RegularExpressions.Match cm in codeRx.Matches(raw)) skip.Add((cm.Index, cm.Index + cm.Length));
+            var shown = new List<System.Text.RegularExpressions.Match>();
+            foreach (System.Text.RegularExpressions.Match m in numRx.Matches(raw))
+            {
+                bool inCode = false;
+                foreach (var (s, e) in skip) { if (m.Index >= s && m.Index < e) { inCode = true; break; } }
+                if (!inCode) shown.Add(m);
+            }
+            if (shown.Count != oNums.Count) return null;
+            for (int i = 0; i < shown.Count; i++)
+            {
+                if (!string.Equals(shown[i].Value.Replace(',', '.'), oNums[i].Value.Replace(',', '.'), StringComparison.Ordinal)) return null;
+            }
+            var sb = new System.Text.StringBuilder(raw);
+            for (int i = shown.Count - 1; i >= 0; i--)
+            {
+                if (shown[i].Value == nNums[i].Value) continue;
+                sb.Remove(shown[i].Index, shown[i].Length);
+                sb.Insert(shown[i].Index, nNums[i].Value);
+            }
+            return sb.ToString();
         }
 
         private static string ReplaceTableCellPreservingFormatting(

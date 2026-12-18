@@ -12,7 +12,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             public ObjectId Id { get; init; }
             public Entity Ent { get; init; } = null!;
             public bool IsDimension { get; init; }
-            public bool IsImmovable { get; init; }
+            public bool IsImmovable { get; set; }
+            /// <summary>Chữ rời đặt trùng khít lên chữ của một kích thước (bản sao người vẽ tạo): hai chữ là một, không phải va chạm.</summary>
+            public ObjectId TwinId { get; set; } = ObjectId.Null;
             public bool IsTouchedOrNear { get; set; }
             public double Span { get; init; }
             public Vector3d Axis { get; init; } = Vector3d.XAxis;
@@ -340,6 +342,23 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
             if (items.Count < 2 && geomSegs.Count == 0) return;
 
+            // Chữ rời trùng khít chữ kích thước (vd MText "721±0.5" chép đè đúng chỗ chữ của kích thước 721): ghép đôi, coi là
+            // một. Nếu không, bước tách va chạm sẽ dời kích thước ra khỏi bản sao của chính nó -> hai số lệch nhau, đường kích
+            // thước chạy xuyên qua chữ.
+            foreach (var tx in items)
+            {
+                if (tx.IsDimension) continue;
+                foreach (var dm in items)
+                {
+                    if (!dm.IsDimension || !dm.TwinId.IsNull) continue;
+                    if (BoxOverlapRatio(tx.Box, dm.Box) < 0.6) continue;
+                    tx.TwinId = dm.Id;
+                    dm.TwinId = tx.Id;
+                    tx.IsImmovable = true;
+                    break;
+                }
+            }
+
             // 4. PHA 1: Đưa chữ các Dimension bị sửa (hoặc đang va chạm chữ khác) ra ngoài nếu bị kẹt/cắt nét
             foreach (var item in items)
             {
@@ -391,6 +410,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                         var a = items[i];
                         var b = items[j];
                         if (!a.IsTouchedOrNear && !b.IsTouchedOrNear) continue;
+                        if (!a.TwinId.IsNull && a.TwinId == b.Id) continue;
                         double boxH = Math.Max(a.Box.MaxPoint.Y - a.Box.MinPoint.Y, b.Box.MaxPoint.Y - b.Box.MinPoint.Y);
                         bool aMod = modifiedIds.Contains(a.Id) && (rigidUnchangedDimIds == null || !rigidUnchangedDimIds.Contains(a.Id));
                         bool bMod = modifiedIds.Contains(b.Id) && (rigidUnchangedDimIds == null || !rigidUnchangedDimIds.Contains(b.Id));
@@ -959,12 +979,24 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             return true;
         }
 
+        /// <summary>Diện tích phần giao / diện tích hộp nhỏ hơn (0..1).</summary>
+        private static double BoxOverlapRatio(Extents3d a, Extents3d b)
+        {
+            double ix = Math.Min(a.MaxPoint.X, b.MaxPoint.X) - Math.Max(a.MinPoint.X, b.MinPoint.X);
+            double iy = Math.Min(a.MaxPoint.Y, b.MaxPoint.Y) - Math.Max(a.MinPoint.Y, b.MinPoint.Y);
+            if (ix <= 0 || iy <= 0) return 0.0;
+            double aa = Math.Max(1e-6, (a.MaxPoint.X - a.MinPoint.X) * (a.MaxPoint.Y - a.MinPoint.Y));
+            double ab = Math.Max(1e-6, (b.MaxPoint.X - b.MinPoint.X) * (b.MaxPoint.Y - b.MinPoint.Y));
+            return (ix * iy) / Math.Min(aa, ab);
+        }
+
         private static int CountItemOverlaps(AnnotItem self, Extents3d box, List<AnnotItem> items, double margin)
         {
             int hits = 0;
             foreach (var other in items)
             {
                 if (ReferenceEquals(self, other)) continue;
+                if (!self.TwinId.IsNull && other.Id == self.TwinId) continue;
                 if (self.HostFrame.HasValue && other.HostFrame.HasValue &&
                     !BoxesOverlap(self.HostFrame.Value, other.HostFrame.Value, -1.0))
                     continue;
