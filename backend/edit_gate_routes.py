@@ -1,7 +1,7 @@
 from fastapi import APIRouter,HTTPException
 from pydantic import BaseModel,Field,ConfigDict
 from cad.catalog import CAD_LOCK
-from backend.services import edit_gate_service as gate,edit_certification_service as certificates,account_service as accounts
+from backend.services import edit_gate_service as gate,edit_certification_service as certificates
 
 router=APIRouter()
 
@@ -9,7 +9,6 @@ router=APIRouter()
 def execute(function,*args):
     try:
         with CAD_LOCK:return function(*args)
-    except accounts.AccountError as error:raise HTTPException(error.status,str(error))
     except (ValueError,OSError,KeyError,TypeError) as error:raise HTTPException(422,str(error))
     except Exception:raise HTTPException(503,'Chưa kiểm được bằng chứng DWG hiện tại; không tự phát hành.') from None
 

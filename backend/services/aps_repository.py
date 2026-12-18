@@ -6,7 +6,7 @@ from backend.services.database_service import connection,decode
 
 
 def save(job):
-    from backend.services.account_service import ACTOR
+    from backend.services.job_context import ACTOR
     job.setdefault('created', datetime.now(timezone.utc).isoformat())
     with connection() as db:
         previous=db.execute('SELECT payload FROM aps_jobs WHERE id=?',(job['id'],)).fetchone()

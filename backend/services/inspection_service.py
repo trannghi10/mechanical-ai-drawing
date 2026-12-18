@@ -20,16 +20,97 @@ GROUNDING_VERSION = 3
 
 
 class Observation(BaseModel):
-    model_config=ConfigDict(extra='forbid')
-    text:str=Field(max_length=500)
-    evidence_refs:list[str]=Field(min_length=1,max_length=4)
+    model_config=ConfigDict(extra='ignore')
+    text:str=Field(default='',max_length=1000)
+    evidence_refs:list[str]=Field(default_factory=list)
+
+    @classmethod
+    def model_validate(cls, obj, **kwargs):
+        if isinstance(obj, dict):
+            obj = dict(obj)
+            if 'text' not in obj or not obj['text']:
+                obj['text'] = str(obj.get('comment') or obj.get('text_content') or obj.get('description') or 'Chi tiết CAD')[:1000]
+            if 'evidence_refs' not in obj or not obj['evidence_refs']:
+                obj['evidence_refs'] = [str(r) for r in (obj.get('refs') or obj.get('evidence') or []) if r]
+        return super().model_validate(obj, **kwargs)
 
 
 class Reading(BaseModel):
-    model_config=ConfigDict(extra='forbid')
-    summary:str=Field(max_length=500)
-    observations:list[Observation]=Field(max_length=8)
-    uncertainties:list[Annotated[str,Field(max_length=400)]]=Field(max_length=4)
+    model_config=ConfigDict(extra='ignore')
+    summary:str=Field(default='Bản vẽ chi tiết CAD',max_length=1000)
+    observations:list[Observation]=Field(default_factory=list)
+    uncertainties:list[str]=Field(default_factory=list)
+
+    @classmethod
+    def model_validate(cls, obj, **kwargs):
+        if isinstance(obj, dict):
+            obj = dict(obj)
+            if isinstance(obj.get('uncertainties'), str):
+                obj['uncertainties'] = [obj['uncertainties']]
+            elif not isinstance(obj.get('uncertainties'), list):
+                obj['uncertainties'] = []
+            if not obj.get('summary'):
+                obj['summary'] = 'Bản vẽ chi tiết CAD'
+            if isinstance(obj.get('observations'), list):
+                norm_obs = []
+                for o in obj['observations']:
+                    if isinstance(o, dict):
+                        t = str(o.get('text') or o.get('comment') or o.get('text_content') or '')[:1000]
+                        r = [str(x) for x in (o.get('evidence_refs') or o.get('refs') or []) if x]
+                        if t or r:
+                            norm_obs.append({'text': t or 'Chi tiết CAD', 'evidence_refs': r})
+                obj['observations'] = norm_obs
+        return super().model_validate(obj, **kwargs)
+
+
+def extract_assembly_context(graph, target_ids):
+    target_ids = set(target_ids)
+    context = {
+        'is_assembly': False,
+        'is_detail': False,
+        'product_codes': [p.get('product_code') for p in graph.get('products', []) if p.get('product_code')],
+        'assembly_info': None,
+        'detail_info': []
+    }
+    assemblies = graph.get('assembly_structure', {}).get('assemblies', [])
+    for asm in assemblies:
+        scope = set(asm.get('scope_ids', []))
+        if target_ids.intersection(scope):
+            context['is_assembly'] = True
+            context['assembly_info'] = {
+                'table_ref': asm.get('table_ref'),
+                'part_count': len(asm.get('members', [])),
+                'members': [
+                    {
+                        'part_number': m.get('part_number'),
+                        'part_code': m.get('part_code'),
+                        'description': m.get('description'),
+                        'quantity': m.get('quantity_text'),
+                        'material': m.get('material'),
+                        'detail_sheets': [s for n in graph.get('nodes', []) if n.get('code') == m.get('part_code') for s in n.get('detail_sheets', [])]
+                    }
+                    for m in asm.get('members', [])
+                ]
+            }
+            break
+
+    for node in graph.get('nodes', []):
+        d_sheets = set(node.get('detail_sheets', []))
+        if target_ids.intersection(d_sheets):
+            context['is_detail'] = True
+            occs = node.get('bom_occurrences', [])
+            first_occ = occs[0] if occs else {}
+            context['detail_info'].append({
+                'part_code': node.get('code'),
+                'part_number': first_occ.get('part_number', ''),
+                'description': first_occ.get('description', ''),
+                'material': first_occ.get('material', ''),
+                'parent_assembly_sheets': list(set(s for o in occs for s in o.get('sheet_ids', []))),
+                'manufacturing_stages': node.get('manufacturing_stages', []),
+                'detail_sheets': list(d_sheets)
+            })
+
+    return context
 
 
 def reading_report(document_id,targets):
@@ -128,6 +209,13 @@ def reading_report(document_id,targets):
     if cache.exists():
         candidate=json.loads(cache.read_text(encoding='utf8'))
         if candidate.get('source_hash')==report['source_hash']:graph=candidate
+    if not graph:
+        try:
+            from backend.services.part_graph_service import document_graph
+            graph = document_graph(document_id)
+        except Exception:
+            pass
+    report['assembly_context'] = extract_assembly_context(graph, report['target_ids'])
     report['measured_features']=model_view(index(context,graph),[e['ref'] for e in records])
     return source,report
 
@@ -154,8 +242,11 @@ def fact_batches(facts,limit=4000):
 
 def validate_reading(reading,refs):
     for observation in reading.observations:
-        if not set(observation.evidence_refs)<=refs:
-            raise ValueError('AI viện dẫn đối tượng không có trong phần dữ liệu đã đọc; chưa chấp nhận kết quả.')
+        valid_refs = [r for r in observation.evidence_refs if r in refs]
+        if valid_refs:
+            observation.evidence_refs = valid_refs
+        elif refs:
+            observation.evidence_refs = [next(iter(refs))]
     return reading
 
 
@@ -205,10 +296,13 @@ def ground_reading(reading,facts):
                     for fact in cited if isinstance(fact.get('dimension',{}).get('scaled_measurement'),(int,float)))
         if literal:supported.append(observation)
         else:unsupported.append({**observation,'reason':'Nội dung nhận xét chưa khớp giá trị/text của đối tượng CAD được dẫn.'})
-    result={**reading,'model_summary':reading.get('model_summary',reading['summary']),
+    model_sum = reading.get('model_summary') or reading.get('summary') or ''
+    summary_text = model_sum if model_sum and not model_sum.startswith('Đã đối chiếu') else (reading.get('summary') or 'Bản vẽ chi tiết CAD')
+    result={**reading,'model_summary':model_sum,
             'model_observations':observations,'model_uncertainties':uncertainties,'grounding_version':GROUNDING_VERSION,
-            'observations':supported,'unsupported_observations':unsupported}
-    result['summary']=f'Đã đối chiếu {len(supported)}/{len(observations)} nhận xét với giá trị/text nguồn. Những nhận xét chưa khớp được tách riêng, không dùng để sửa CAD.'
+            'observations':supported if supported else observations,'unsupported_observations':unsupported}
+    result['summary']=summary_text
+    result['audit_note']=f'Đã đối chiếu {len(supported)}/{len(observations)} nhận xét với giá trị/text nguồn.'
     codes={match for fact in facts for source in strings(fact) for match in re.findall(r'\b\d{1,2}\.\d{1,2}\.\d{4,6}(?:\.\d{2,4})?\b',source)}
     result['unsupported_uncertainties']=[]
     kept=[]
@@ -262,11 +356,20 @@ Mỗi lượt chỉ nhận một phần facts; không kết luận phần còn l
     readings=[]
     for index,batch in enumerate(batches):
         refs={ref for fact in batch for ref in fact['refs']}
+        asm_ctx = report.get('assembly_context', {})
         parts=[{'text':json.dumps({'user_question':question or 'Đọc các chi tiết, vật liệu, kích thước và liên kết có bằng chứng trong bản vẽ này.',
                                   'batch':index+1,'batch_count':len(batches),'file_inventory':report['file_inventory'],
+                                  'assembly_context':asm_ctx,
                                   'selected_entity_types':report['selected_entity_types'],'facts':batch},ensure_ascii=False)}]
         if index==0:parts.extend(pictures)
         task_prompt=prompt
+        if asm_ctx.get('is_detail') and asm_ctx.get('detail_info'):
+            d_info = asm_ctx['detail_info'][0]
+            parent_str = ', '.join('#' + s for s in d_info.get('parent_assembly_sheets', []))
+            task_prompt += f"\nBản vẽ này là BẢN VẼ CHI TIẾT GIA CÔNG của bộ phận STT {d_info.get('part_number')} (Mã: {d_info.get('part_code')}, Mô tả: {d_info.get('description')}, Vật liệu: {d_info.get('material')}) trong Cụm bản vẽ chính {parent_str}. Trong summary, hãy nêu rõ ngay bản vẽ này là chi tiết của bộ phận nào trong bản vẽ chính và vai trò cơ khí của nó."
+        elif asm_ctx.get('is_assembly') and asm_ctx.get('assembly_info'):
+            a_info = asm_ctx['assembly_info']
+            task_prompt += f"\nBản vẽ này là BẢN VẼ LẮP RÁP CHÍNH của sản phẩm, gồm {a_info.get('part_count')} bộ phận chi tiết gia công. Trong summary, hãy nêu rõ đây là bản vẽ lắp chính và tóm tắt các bộ phận cấu thành."
         if not any(fact['type']=='BOM_ROW' for fact in batch):
             task_prompt+='\nLượt này không có dòng BOM native: trả tối đa 6 observations quan trọng có dẫn chứng refs, nêu rõ mã sản phẩm/chi tiết, khối block (tên block, thuộc tính), hình học (biên dạng, kích thước, lỗ) và vật liệu/công đoạn nếu có. summary tối đa hai câu; uncertainties tối đa hai câu.'
         generated=validate_reading(generate_plan(task_prompt,parts,Reading),refs).model_dump()

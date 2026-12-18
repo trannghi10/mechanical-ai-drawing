@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+    <RootNamespace>AIDWGEditor.DimensionEngine</RootNamespace>
+    <AssemblyName>AIDWGEditor.DimensionEngine</AssemblyName>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- Exclude legacy ODA files so only Native AutoCAD 2027 files are built -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);Oda*.cs;Core\**;Scanner\**;Validator\**;Geometry\GeometryMatcher.cs</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- AutoCAD 2027 .NET 8.0 Core References -->
+    <Reference Include="AcDbMgd">
+      <HintPath>D:\AutoCAD 2027\acdbmgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="AcMgd">
+      <HintPath>D:\AutoCAD 2027\acmgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="AcCoreMgd">
+      <HintPath>D:\AutoCAD 2027\accoremgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

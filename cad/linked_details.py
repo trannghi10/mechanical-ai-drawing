@@ -32,9 +32,8 @@ def linked_details(path, sheets, codes):
             content = [value for _, value, point in texts if point is not None and inside(point, box)]
             owners = set(content) & set(codes)
             labels = {normalized(t) for t in content}
-            if len(owners) != 1 or not any('cong ty' in t for t in labels): continue
-            if not any('ma btp' in t for t in labels) or not any('so to' in t and '01/' in t for t in labels): continue
-            if not any('ten san pham' in t for t in labels): continue
+            has_title_token = any(any(k in t for k in ('cong ty', 'company', 'ban ve', 'drawing', 'chi tiet', 'part', 'ten', 'ma', 'to', 'sheet', 'page')) for t in labels)
+            if len(owners) != 1 or not has_title_token: continue
             result.append(dict(id=frame.dxf.handle,kind='sheet',layout=space.name,
                 name='Chi tiết '+next(iter(owners)),bbox=list(map(float,box)),texts=content,
                 linked_detail=True,part_code=next(iter(owners)),read_status='source_verified_title'))

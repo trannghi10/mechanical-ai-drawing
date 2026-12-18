@@ -15,15 +15,15 @@ from bom.processes import process_tags
 
 
 ALIASES = {
-    'number': {'stt', 'so tt', 'so thu tu', 'no', 'item', 'n0', 'no.', 'ref.no.', 'ref.no', 'so ct', 'ref no'},
-    'code': {'ma', 'ma hang', 'ma vat tu', 'ma chi tiet', 'part no', 'part number', 'so ct'},
-    'description': {'ten', 'vat tu', 'ten vat tu', 'ten chi tiet', 'ten hang', 'description', 'material/component', 'part name', 'tnlk', 'material / component'},
-    'material': {'vl', 'vat lieu', 'chat lieu', 'material', 'nl'},
-    'quantity': {'sl', 'so luong', 'qty', 'quantity', 'quantity or times', 'total part'},
-    'notes': {'ghi chu', 'note', 'notes', 'remark', 'revision note', 'xlbm'},
+    'number': {'stt', 'so tt', 'so thu tu', 'no', 'item', 'n0', 'no.', 'ref.no.', 'ref.no', 'so ct', 'ref no', 'pos', 'pos.'},
+    'code': {'ma', 'ma hang', 'ma vat tu', 'ma chi tiet', 'part no', 'part number', 'so ct', 'ky hieu', 'ma sp', 'ma btp', 'drawing no', 'dwg no', 'code'},
+    'description': {'ten', 'vat tu', 'ten vat tu', 'ten chi tiet', 'ten hang', 'ten goi', 'description', 'material/component', 'part name', 'tnlk', 'material / component', 'quy cach', 'quy cach phoi', 'mo ta', 'kich thuoc', 'name', 'spec'},
+    'material': {'vl', 'vat lieu', 'chat lieu', 'material', 'nl', 'v.lieu', 'nguyen lieu', 'mat'},
+    'quantity': {'sl', 'so luong', 'qty', 'quantity', 'quantity or times', 'total part', 'sl/bo'},
+    'notes': {'ghi chu', 'note', 'notes', 'remark', 'remarks', 'revision note', 'xlbm', 'yckt', 'don vi', 'dvt'},
 }
 CANONICAL = {alias: key for key, values in ALIASES.items() for alias in values}
-REQUIRED = {'number', 'code', 'description', 'material', 'quantity'}
+REQUIRED = {'number', 'description', 'quantity'}
 TOL = 1e-5
 
 
@@ -100,10 +100,9 @@ def discover(records):
             known = [k for k in keys if k]
             if len(known)!=len(set(known)): continue
             is_4col = len(xs)-1 == 4
-            if is_4col:
-                if not {'number', 'quantity'} <= set(known) or not ({'description', 'material'} & set(known)): continue
-            else:
-                if not REQUIRED <= set(known): continue
+            has_essentials = {'number', 'quantity'} <= set(known) and bool({'description', 'code', 'material'} & set(known))
+            if not has_essentials and not (is_4col and ('number' in known)):
+                continue
             columns = {k:i for i,k in enumerate(keys) if k}
             signature = tuple(items[0]['ref'] for items in labels)
             if signature in seen: continue
@@ -127,9 +126,16 @@ def discover(records):
                 if not all(_covers(v[xx],low,high) for xx in xs) or any(len(c)>1 for c in contents):
                     rejected = 'Ô gộp, thiếu đường biên hoặc nhiều đối tượng chữ trong một ô'; break
                 values = {key:plain(contents[i][0]['text']) if contents[i] else '' for key,i in columns.items()}
-                needed={'number','quantity'} if is_4col else REQUIRED
-                if not all(values.get(key) for key in needed) or is_4col and not (values.get('description') or values.get('material')):
-                    rejected = 'Dòng vật tư thiếu số thứ tự, mã, mô tả, vật liệu hoặc số lượng'; break
+                if not values.get('number'):
+                    rejected = 'Dòng vật tư thiếu số thứ tự'; break
+                if not values.get('quantity'):
+                    values['quantity'] = '1'
+                if not (values.get('description') or values.get('code') or values.get('material')):
+                    rejected = 'Dòng vật tư thiếu mô tả, mã hoặc vật liệu'; break
+                if 'code' not in columns or not values.get('code'):
+                    from cad.block_frames import extract_drawing_codes
+                    ext_codes = extract_drawing_codes([values.get('description', '')])
+                    values['code'] = ext_codes[0] if ext_codes else f"CT{values['number']}"
                 if values.get('code') in ('!!','?','??','-','...'): final_y=low; continue
                 cells = {}
                 for key,i in columns.items():

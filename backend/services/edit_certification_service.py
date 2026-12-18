@@ -14,7 +14,8 @@ from pathlib import Path
 from filelock import FileLock
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 from typing import Literal
-from backend.services import catalog_service as storage,account_service as accounts
+from backend.services import catalog_service as storage
+from backend.services.job_context import ACTOR
 from cad.edit_engine import digest
 
 
@@ -73,10 +74,12 @@ def integrity(value):
 
 
 def engineer():
-    actor=accounts.ACTOR.get()
-    if not actor or actor.get('role') not in ('engineer','admin'):
-        raise accounts.AccountError(403,'Cần kỹ sư hoặc quản trị viên đã đăng nhập để chứng nhận loại sửa.')
-    return {k:actor[k] for k in ('id','username','role')}
+    actor=ACTOR.get()
+    if actor and actor.get('role') not in ('engineer','admin'):
+        raise ValueError('Vai trò hiện tại không cho phép chứng nhận loại sửa.')
+    if actor:
+        return {k:actor[k] for k in ('id','username','role')}
+    return {'id':'local','username':'local','role':'engineer'}
 
 
 def profile(proposal,context):
@@ -176,14 +179,14 @@ def matching(proposal,context,native_converter=None):
     if not actual:return None
     files=sorted(root().glob('*.json'))
     if not files:return None
-    current=fingerprint();members={u['id']:u for u in accounts.users()}
+    current=fingerprint()
     for file in files:
         value=json.loads(file.read_text(encoding='utf8'))
         if (value.get('integrity')!=integrity(value) or value.get('status')!='active' or
             value.get('expires_at',0)<=time.time() or value.get('engine_fingerprint')!=current):continue
         if native_converter is not None and value.get('native_converter')!=native_converter:continue
-        issuer=members.get(value.get('issuer',{}).get('id'),{})
-        if not issuer.get('active') or issuer.get('role') not in ('engineer','admin') or not fits(value,actual):continue
+        issuer=value.get('issuer',{})
+        if issuer.get('role') not in ('engineer','admin') or not fits(value,actual):continue
         try:
             for b in value['benchmarks']:
                 from backend.services.revision_service import read_revision

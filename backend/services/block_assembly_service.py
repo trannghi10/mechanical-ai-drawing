@@ -18,7 +18,7 @@ from bom.reader import plain, normalized, part_number_key
 from backend.services import catalog_service as storage
 from backend.services.part_graph_service import document_graph
 
-VERSION = 2
+VERSION = 3
 
 
 def get_block_assembly(document_id: str) -> Dict[str, Any]:
@@ -49,6 +49,15 @@ def get_block_assembly(document_id: str) -> Dict[str, Any]:
 
 def analyze_block_assembly(folder: Path, status: Dict[str, Any], graph: Dict[str, Any], sheets: List[Dict[str, Any]]) -> Dict[str, Any]:
     nodes = {n["code"]: n for n in graph.get("nodes", [])}
+    # Bảng kê (BOM) sót lại ngoài mọi khung bản vẽ (vd bảng của sản phẩm khác copy vào model space) không mô tả
+    # sản phẩm này: bỏ các chi tiết chỉ xuất hiện ở những bảng đó khi file có khung bản vẽ thật.
+    if sheets:
+        def _in_some_sheet(node: Dict[str, Any]) -> bool:
+            occ = node.get("bom_occurrences") or []
+            return (not occ) or any(o.get("sheet_ids") for o in occ) or bool(node.get("detail_sheets"))
+        framed = {c: n for c, n in nodes.items() if _in_some_sheet(n)}
+        if len(framed) < len(nodes):
+            nodes = framed
     drawing_rows = graph.get("drawing_rows", {})
     frame_groups = drawing_rows.get("frame_groups", [])
     structure = graph.get("assembly_structure", {})

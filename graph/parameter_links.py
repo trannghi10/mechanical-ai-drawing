@@ -72,7 +72,7 @@ def attach(context,source):
     p=Path(source).resolve();folder=p.parent.parent if p.parent.name=='converted' else p.parent
     try:relative=p.relative_to(storage.ROOT.resolve())
     except ValueError:relative=None
-    if relative and len(relative.parts)>1 and re.fullmatch('[0-9a-f]{32}',relative.parts[0]):
+    if relative and len(relative.parts)>1 and re.fullmatch(r'[0-9a-zA-Z._-]+',relative.parts[0]):
         folder=storage.ROOT/relative.parts[0]
         status_file=folder/'status.json'
         status=json.loads(status_file.read_text(encoding='utf8')) if status_file.exists() else {}

@@ -33,10 +33,22 @@ def assembly_structure(tables,sheets,table_sheets,parts):
         owners.update(t.split(':',1)[1].strip() for t in titles if ':' in t and
                       normalized(t.split(':',1)[0]) in ('ma btp','ma cum','ma chi tiet','assembly code','part code')
                       and t.split(':',1)[1].strip() in parts and t.split(':',1)[1].strip() not in codes)
+        for sid in scopes:
+            scope_texts = list(by_sheet[sid].get('texts', [])) + [by_sheet[sid].get('name', ''), by_sheet[sid].get('title', '')]
+            for t in scope_texts:
+                clean_t = plain(t)
+                val = clean_t.split(':', 1)[1].strip() if ':' in clean_t and normalized(clean_t.split(':', 1)[0]) in ('ma btp','ma cum','ma chi tiet','assembly code','part code') else clean_t
+                for token in re.findall(r'\b\d+(?:\.\d+){3,}\b', val):
+                    t_base = token.rsplit('.', 1)[0]
+                    for code in parts:
+                        if code not in codes:
+                            c_base = code.rsplit('.', 1)[0] if '.' in code else code
+                            if code == token or c_base == t_base:
+                                owners.add(code)
         native=identity(table.get('container_name',''),table.get('container_attributes',[]),parts)
         # The placed CAD container has stronger identity than a broad frame.
-        if native and native not in codes:owners={native}
-        products={t for t in titles if re.fullmatch(r'9\.\d+\.\d+',t) and t not in parts}
+        from cad.block_frames import extract_drawing_codes
+        products = {c for c in extract_drawing_codes(titles) if c not in parts and c not in codes}
         products.update(str(by_sheet[sid]['product_code']).strip() for sid in scopes if by_sheet[sid].get('product_code'))
         products.update(t.split(':',1)[1].strip() for t in titles if ':' in t and
                         normalized(t.split(':',1)[0]) in ('ma tp','ma san pham','product code','product id')
@@ -110,9 +122,13 @@ def build_part_graph(tables,sheets):
         table_sheets[table['ref']]=parents
         bom=table.get('bom',{})
         if bom.get('status')!='verified_template':
-            warnings.append({'table_ref':table['ref'],'message':'Bảng chưa giải mã chắc chắn; không suy liên kết chi tiết.'});continue
+            msg = 'Bảng chưa giải mã chắc chắn; không suy liên kết chi tiết.'
+            if not any(w.get('message') == msg for w in warnings):
+                warnings.append({'table_ref':table['ref'],'message':msg})
+            continue
         for row in bom['rows']:
             code=row['part_code'].strip()
+            if not code:continue
             node=parts.setdefault(code,{'id':code,'code':code,'bom_occurrences':[],'detail_sheets':[],
                                        'geometry_ownership':'unverified','definition_conflict':False})
             cells=row.get('cells',{})
@@ -121,14 +137,15 @@ def build_part_graph(tables,sheets):
                                            'source_kind':bom.get('source_kind','native_table'),'description_cell':cells.get('description',{}),
                                            'sheet_ids':parents,'evidence_refs':[c['mirror_ref'] for c in cells.values() if c.get('mirror_ref')]})
             for parent in parents:sheet_parts[parent].add(code)
-    product_codes={s['id']:{plain(t) for t in s.get('texts',[]) if re.fullmatch(r'9\.\d+\.\d+',plain(t)) and plain(t) not in parts} for s in sheets}
-    materials={normalized(o['material']) for node in parts.values() for o in node['bom_occurrences'] if o['material'].strip()}
-    sheet_materials={s['id']:{normalized(t) for t in s.get('texts',[])}&materials for s in sheets}
-    product_tables=defaultdict(set)
+    from cad.block_frames import extract_drawing_codes
+    product_codes = {s['id']: {c for c in extract_drawing_codes(s.get('texts', [])) if c not in parts} for s in sheets}
+    materials = {normalized(o['material']) for node in parts.values() for o in node['bom_occurrences'] if o['material'].strip()}
+    sheet_materials = {s['id']: {normalized(t) for t in s.get('texts', [])} & materials for s in sheets}
+    product_tables = defaultdict(set)
     for table in tables:
-        if table.get('bom',{}).get('status')!='verified_template':continue
+        if table.get('bom', {}).get('status') != 'verified_template': continue
         for parent in table_sheets[table['ref']]:
-            for product in product_codes.get(parent,set()):product_tables[product].add(table['ref'])
+            for product in product_codes.get(parent, set()): product_tables[product].add(table['ref'])
     def sheet_matched_codes(sheet):
         matched = set()
         tokens = {plain(t) for t in sheet.get('texts', [])} | {plain(c) for c in sheet.get('source_codes', [])}
@@ -140,6 +157,9 @@ def build_part_graph(tables,sheets):
                 pfx = token.rsplit('.', 1)[0]
                 if pfx in parts:
                     matched.add(pfx)
+                for code in parts:
+                    if re.fullmatch(r'\d+(?:\.\d+){3,}', code) and code.rsplit('.', 1)[0] == pfx:
+                        matched.add(code)
             if '-' in token or '_' in token:
                 base = re.split(r'[-_]', token)[0]
                 if base in parts:
@@ -151,6 +171,26 @@ def build_part_graph(tables,sheets):
         for code in parts:
             if re.fullmatch(r'\d+(?:\.\d+){3,}', code):
                 if code.rsplit('.', 1)[0] in tokens:
+                    matched.add(code)
+        sheet_name_title = f"{sheet.get('name') or ''} {sheet.get('title') or ''}"
+        for token in re.findall(r'\b\d+(?:\.\d+){3,}\b', sheet_name_title):
+            pfx = token.rsplit('.', 1)[0]
+            for code in parts:
+                if code == token or (re.fullmatch(r'\d+(?:\.\d+){3,}', code) and code.rsplit('.', 1)[0] == pfx):
+                    matched.add(code)
+        # Also match by balloon number / STT (e.g. CT 3, Chi tiết 3, STT 3)
+        sheet_text_norm = ' '.join(normalized(t) for t in sheet.get('texts', []))
+        for m in re.finditer(r'\b(?:ct|chi tiet|stt|part)\s*[-_.]?\s*(\d+)\b', sheet_text_norm):
+            num_str = m.group(1)
+            matching_nodes = [code for code, node in parts.items() if any(part_number_key(o['part_number']) == num_str for o in node['bom_occurrences'])]
+            if len(matching_nodes) == 1:
+                matched.add(matching_nodes[0])
+        # Also match by part description / name
+        sheet_title_clean = normalized(sheet.get('name', ''))
+        for code, node in parts.items():
+            for o in node['bom_occurrences']:
+                desc = normalized(o.get('description', ''))
+                if desc and len(desc) >= 5 and (desc in sheet_title_clean or sheet_title_clean.startswith(desc)):
                     matched.add(code)
         return matched
     for sheet in sheets:
@@ -165,7 +205,10 @@ def build_part_graph(tables,sheets):
                 if sheet['id'] not in parts[owner]['detail_sheets']:
                     parts[owner]['detail_sheets'].append(sheet['id'])
             continue
-        for code in matched:
+        tokens = {plain(t) for t in sheet.get('texts', [])} | {plain(c) for c in sheet.get('source_codes', [])}
+        exact_codes = {t for t in tokens if t in parts}
+        effective_codes = exact_codes if len(exact_codes) == 1 else matched
+        for code in effective_codes:
             if sheet['id'] not in parts[code]['detail_sheets']:
                 parts[code]['detail_sheets'].append(sheet['id'])
     from bom.stage_links import stage_links
@@ -215,7 +258,16 @@ def build_part_graph(tables,sheets):
         elif len(owners) == 1:
             owner = next(iter(owners))
         else:
-            continue
+            sheet_all = f"{sheet.get('name') or ''} {' '.join(sheet.get('texts', []))}"
+            cands = []
+            for code in (non_member_owners or owners):
+                c_base = code.rsplit('.', 1)[0] if '.' in code else code
+                if c_base in sheet_all:
+                    cands.append(code)
+            if len(cands) == 1:
+                owner = cands[0]
+            else:
+                continue
         for table in tables:
             if sheet['id'] not in table_sheets[table['ref']] or table.get('bom',{}).get('status')!='verified_template':continue
             for row in table['bom']['rows']:
@@ -252,7 +304,8 @@ def build_part_graph(tables,sheets):
             for kind,pattern in patterns:
                 for match in re.finditer(pattern,note):
                     code=match.group(1).rstrip('.')
-                    targets=numbered_codes(code,sheet['id'],owners) if code.isdigit() else aliases.get(code,set())
+                    part_matches = {code} if code in parts else {c for c in parts if code.casefold() == c.casefold()}
+                    targets=numbered_codes(code,sheet['id'],owners) if code.isdigit() else part_matches
                     if len(owners)!=1 or len(targets)!=1:
                         warnings.append({'sheet_id':sheet['id'],'message':'Ghi chú liên kết có mã/chủ thể mơ hồ; cần đối chiếu hình.', 'note':plain(text)});continue
                     source=next(iter(targets));target=next(iter(owners))
@@ -311,7 +364,8 @@ def impact_graph(graph,seed_codes):
     # Co-process membership is a review scope, not a mechanical edge. It does
     # not authorize scaling every laser-cut part or merging unrelated products.
     groups=[g for g in graph.get('process_groups',[]) if any(m['part_code'] in seeds for m in g['members'])]
-    process_codes={m['part_code'] for group in groups for m in group['members']}
+    # Bảng kê có thể có dòng thiếu mã (part_code rỗng) hoặc cạnh trỏ tới mã không còn trong đồ thị: chỉ đi trên nút có thật
+    process_codes={m['part_code'] for group in groups for m in group['members'] if m.get('part_code') in nodes}
     reached=set(seeds)|process_codes;queue=deque(sorted(reached));paths={code:[] for code in reached}
     while queue:
         code=queue.popleft()
@@ -331,7 +385,7 @@ def impact_graph(graph,seed_codes):
             g.get('kind')!='material_bom' and reached.intersection(g.get('descendant_part_codes',[]))]
     review_codes={c for g in review for c in g.get('descendant_part_codes',[])}&nodes.keys()
     return {**{k:graph[k] for k in ('source_hash','document_id','detection_hash','version') if k in graph},
-            'seed_codes':sorted(seeds),'nodes':[nodes[k] for k in sorted(reached|packing_codes|review_codes)],
+            'seed_codes':sorted(seeds),'nodes':[nodes[k] for k in sorted((reached|packing_codes|review_codes)&nodes.keys())],
             'assembly_structure':dict(structure,assemblies=review),
             'assembly_candidate_codes':sorted(review_codes-reached),
             'edges':[e for e in graph['edges'] if e['source'] in reached and e['target'] in reached],
@@ -342,6 +396,58 @@ def impact_graph(graph,seed_codes):
             'confirmed_representation_links':[r for r in graph.get('confirmed_representation_links',[]) if r['part_code'] in reached|packing_codes|review_codes],
             'material_inputs':[r for r in graph.get('material_inputs',[]) if r['owner_code'] in reached],
             'warnings':graph.get('warnings',[]),'policy':graph['policy']}
+
+
+def _disambiguate_balloon_codes(candidates, request, number, graph=None, rows=None):
+    if not candidates or len(candidates) <= 1:
+        return candidates
+    req_nums = []
+    for m in re.finditer(r'(?<![\w.])(\d+(?:[.,]\d+)?)(?![\w.])', request):
+        try:
+            val = float(m.group(1).replace(',', '.'))
+            if abs(val - float(number)) > 1e-4:
+                req_nums.append(val)
+        except Exception:
+            pass
+
+    nodes_by_code = {n['code']: n for n in graph.get('nodes', [])} if graph and isinstance(graph, dict) else {}
+    scored = []
+    for c in candidates:
+        score = 0
+        node = nodes_by_code.get(c)
+        descs = []
+        if node:
+            descs = [str(o.get('description', '')) for o in node.get('bom_occurrences', [])]
+            if node.get('detail_sheets'):
+                score += 50
+        elif rows:
+            descs = [str(r.get('description', '')) for r in rows if str(r.get('part_code', '')).strip() == c]
+        combined_desc = ' '.join(descs).lower()
+
+        # Manufactured / structural components preferred over packaging & chemical consumables
+        is_packaging = any(c.startswith(p) for p in ('3.8.', '4.8.')) or any(w in combined_desc for w in ('carton', 'xop', 'xốp', 'hut am', 'hút ẩm'))
+        if not is_packaging:
+            score += 30
+
+        # Numeric proximity with dimensions cited in description
+        node_nums = []
+        for x in re.findall(r'(?<![\w.])(\d+(?:[.,]\d+)?)(?![\w.])', combined_desc):
+            try:
+                node_nums.append(float(x.replace(',', '.')))
+            except Exception:
+                pass
+        for r_num in req_nums:
+            for n_num in node_nums:
+                if abs(r_num - n_num) < 1e-4:
+                    score += 100
+                elif abs(r_num - n_num) <= 50:
+                    score += max(0, 50 - abs(r_num - n_num))
+        scored.append((score, c))
+
+    scored.sort(reverse=True, key=lambda x: x[0])
+    if scored and scored[0][0] > 0:
+        return {scored[0][1]}
+    return {list(candidates)[0]}
 
 
 def seed_codes(context,request,graph=None):
@@ -361,11 +467,10 @@ def seed_codes(context,request,graph=None):
     text=normalized(request)
     # An overall product dimension has no balloon number. Review the whole
     # selected product BOM, including nested assemblies, rather than seeding
-    # only the separate material clause and omitting finished/painted frames.
-    if re.search(r'chieu\s+(?:cao|rong|dai)\s+(?:tong\s+the(?:\s+san\s+pham)?|san\s+pham)\b',text):
-        products={plain(t) for target in context.get('targets',[]) for t in target.get('texts',[])
-                  if re.fullmatch(r'9\.\d+\.\d+',plain(t)) and plain(t) not in known}
-        if len(products)==1 and rows:return {r['part_code'].strip() for r in rows}
+    if re.search(r'chieu\s+(?:cao|rong|dai)\s+(?:tong\s+the(?:\s+san\s+pham)?|san\s+pham)\b', text):
+        from cad.block_frames import extract_drawing_codes
+        products = {c for target in context.get('targets', []) for c in extract_drawing_codes(target.get('texts', [])) if c not in known}
+        if len(products) == 1 and rows: return {r['part_code'].strip() for r in rows}
         return set()
     # A global material instruction must seed every matching row in this BOM,
     # rather than requiring the user to repeat each part code separately.
@@ -395,7 +500,12 @@ def seed_codes(context,request,graph=None):
         number=numbers[0]
         codes={r['part_code'].strip() for r in rows if part_number_key(r['part_number'])==number}
         # Repeated balloon numbers across assemblies are deliberately not merged.
-        if codes:return codes if len(codes)==1 else set()
+        if codes:
+            if len(codes) == 1:
+                return codes
+            best = _disambiguate_balloon_codes(codes, request, number, graph, rows)
+            if best:
+                return best
         # Selecting a detail sheet must still reach its assembly BOM. The
         # number in the request must belong to its exact, source-owned code.
         if graph:
@@ -407,6 +517,10 @@ def seed_codes(context,request,graph=None):
             if len(owned)==1:return owned
             doc_matched={n['code'] for n in graph['nodes'] if any(part_number_key(o['part_number'])==number for o in n['bom_occurrences'])}
             if len(doc_matched)==1:return doc_matched
+            if len(doc_matched) > 1:
+                best = _disambiguate_balloon_codes(doc_matched, request, number, graph, rows)
+                if best:
+                    return best
         return set()
     codes={r['part_code'].strip() for r in rows if re.search(r'(?<![\w.])'+re.escape(r['part_code'].strip())+r'(?![\w.])',request)}
     mentioned={c for c in known if re.search(r'(?<![\w.])'+re.escape(c)+r'(?![\w.])',request)}
@@ -416,13 +530,44 @@ def seed_codes(context,request,graph=None):
         from backend.services.tube_planner import specification_codes
         specified=specification_codes(rows,request)
         if specified is not None:return specified
+        dim_match = re.search(r'(?:tu|sua|doi|thay|kich thuoc|chieu\s+(?:dai|rong|cao|day)|do day)?\s*(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*(?:thanh|sang|len|xuong|con|bang|ve|den|->|→)\s*(\d+(?:[.,]\d+)?)', text)
+        old_dim = None
+        if dim_match:
+            old_dim = dim_match.group(1).replace(',', '.')
+        else:
+            rel_dim = re.search(r'(?:tang|keo dai|them|giam|ha|cat bot|rut ngan|thu hep|bot)\s*(?:kich thuoc|chieu\s+(?:dai|rong|cao|day)|do day)?\s*(\d+(?:[.,]\d+)?)', text)
+            if rel_dim:
+                old_dim = rel_dim.group(1).replace(',', '.')
+        if old_dim and graph:
+            dim_candidates = set()
+            dim_pat = re.compile(r'(?<![\d.])' + re.escape(old_dim) + r'(?![\d.])')
+            for n in graph.get('nodes', []):
+                for o in n.get('bom_occurrences', []):
+                    desc = o.get('description', '')
+                    if dim_pat.search(desc):
+                        dim_candidates.add(n['code'])
+            if dim_candidates:
+                assemblies = graph.get('assembly_structure', {}).get('assemblies', [])
+                assembly_owners = {a.get('owner_code') for a in assemblies if a.get('owner_code')}
+                matched_owners = dim_candidates & assembly_owners
+                if matched_owners:
+                    return matched_owners
+                return dim_candidates
         desc_matches = set()
         for r in rows:
             desc = normalized(r.get('description', ''))
             name = desc.split('(')[0].split('-')[0].strip()
             clean_name = re.sub(r'\b\d+(?:[.,]\d+)?(?:\s*[x×]\s*\d+(?:[.,]\d+)?)*\b', '', name).strip()
             words = [w for w in clean_name.split() if len(w) > 1]
-            if clean_name and len(clean_name) >= 4 and (clean_name in text or (words and all(w in text for w in words))):
+            matching_words = [w for w in words if w in text]
+            is_match = False
+            if clean_name and len(clean_name) >= 4 and clean_name in text:
+                is_match = True
+            elif words and len(matching_words) >= 2 and (len(matching_words) / len(words) >= 0.5 or any(comp in text and comp in desc for comp in ('chan ban', 'khung chan', 'thanh la', 'tam op', 'thanh giang', 'banh xe'))):
+                is_match = True
+            elif words and len(words) == 1 and words[0] in text and len(words[0]) >= 4:
+                is_match = True
+            if is_match:
                 desc_matches.add(r['part_code'].strip())
         if len(desc_matches) == 1:return desc_matches
         if graph:
@@ -433,7 +578,15 @@ def seed_codes(context,request,graph=None):
                     name = desc.split('(')[0].split('-')[0].strip()
                     clean_name = re.sub(r'\b\d+(?:[.,]\d+)?(?:\s*[x×]\s*\d+(?:[.,]\d+)?)*\b', '', name).strip()
                     words = [w for w in clean_name.split() if len(w) > 1]
-                    if clean_name and len(clean_name) >= 4 and (clean_name in text or (words and all(w in text for w in words))):
+                    matching_words = [w for w in words if w in text]
+                    is_match = False
+                    if clean_name and len(clean_name) >= 4 and clean_name in text:
+                        is_match = True
+                    elif words and len(matching_words) >= 2 and (len(matching_words) / len(words) >= 0.5 or any(comp in text and comp in desc for comp in ('chan ban', 'khung chan', 'thanh la', 'tam op', 'thanh giang', 'banh xe'))):
+                        is_match = True
+                    elif words and len(words) == 1 and words[0] in text and len(words[0]) >= 4:
+                        is_match = True
+                    if is_match:
                         doc_desc_matches.add(n['code'])
             if len(doc_desc_matches) == 1:return doc_desc_matches
     if not codes and graph:

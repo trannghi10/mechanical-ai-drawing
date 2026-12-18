@@ -18,7 +18,7 @@ def identity(value):
 
 def build(context,graph=None):
     graph=graph or context.get('part_graph',{});source=context['source_hash']
-    if graph.get('source_hash') and graph['source_hash']!=source:
+    if not context.get('base_revision_id') and graph.get('source_hash') and graph['source_hash']!=source:
         raise ValueError('Part graph and design registry must refer to the same immutable CAD source')
     targets={t['id'] for t in context.get('targets',[])}
     records={e['ref']:e for e in context['entities']}

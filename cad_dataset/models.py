@@ -65,7 +65,7 @@ class Asset(Strict):
     format: Literal['DWG','DXF','STEP','PNG','JSON','TEXT']
     role: Literal['original','before','after','image','source_labels','parameters','source_metadata','native_dxf','verification','license']
     storage: Literal['dataset','document'] = 'dataset'
-    document_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
+    document_id: str | None = Field(default=None, pattern=r'^[0-9a-zA-Z._-]+$')
     download_url: str | None = None
     validation: Literal['downloaded','signature_checked','parsed','native_opened','native_roundtrip'] = 'downloaded'
 

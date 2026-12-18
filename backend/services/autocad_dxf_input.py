@@ -58,8 +58,8 @@ def conversion_input(document_id,source):
         else:
             inputs=directory/'input';outputs=directory/'output';inputs.mkdir(exist_ok=True);outputs.mkdir(exist_ok=True)
             shutil.copyfile(source,inputs/'input.dxf')
-            result=subprocess.run([converter,str(inputs),str(outputs),'ACAD2018','DWG','0','0','input.dxf'],
-                                  capture_output=True,timeout=180,creationflags=getattr(os,'CREATE_NO_WINDOW',0))
+            from cad.converter import run_oda_hidden
+            result=run_oda_hidden([converter,str(inputs),str(outputs),'ACAD2018','DWG','0','0','input.dxf'],timeout=180)
             if result.returncode or not target.is_file() or target.read_bytes()[:6]!=b'AC1032':raise ValueError('Local ODA bridge did not create a valid DWG')
             if digest(source)!=normalization['source_hash'] or digest(inputs/'input.dxf')!=normalization['source_hash']:raise ValueError('CAD bridge source changed')
             bridge=dict(source_hash=digest(source),converter_hash=converter_hash,dwg_hash=digest(target),

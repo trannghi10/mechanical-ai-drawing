@@ -29,15 +29,105 @@ def related_scope(targets,context,sheets,request,part_graph=None,derived_codes=(
         stage_sources=set()
         if seed_specs:
             for sheet in sheets:
-                if any(physical_spec(t) in seed_specs for t in sheet.get('texts',[])):
+                all_sheet_texts = list(sheet.get('texts', [])) + [sheet.get('name') or '', sheet.get('title') or '']
+                if any(physical_spec(t) in seed_specs for t in all_sheet_texts):
                     stage_sources.add(sheet['id'])
         wanted.update(stage_sources)
-        selected={t["id"] for t in targets};expanded=list(targets);links=[]
+        assembly_titles = set()
+        for s in sheets:
+            if s['id'] in wanted and s.get('name'):
+                s_prefix = s['name'].split('(')[0].strip()
+                p_lower = s_prefix.lower()
+                if len(s_prefix) >= 3 and any(k in p_lower for k in ('khung', 'cum', 'cụm', 'kết cấu', 'ket cau')) and not any(k in p_lower for k in ('m.', 'cường', 'cuong', 'designer', 'người', 'nguoi', 'drafter')):
+                    assembly_titles.add(s_prefix)
         for sheet in sheets:
-            if sheet["id"] not in wanted or sheet["id"] in selected:continue
+            s_title = sheet.get('name', '').split('(')[0].strip()
+            if s_title and s_title in assembly_titles:
+                wanted.add(sheet['id'])
+        product_codes = set()
+        for s in sheets:
+            if s['id'] in wanted:
+                s_text = f"{s.get('name') or ''} {s.get('title') or ''} {' '.join(s.get('texts', []))}"
+                for code in re.findall(r'[A-Za-z0-9]+-[A-Za-z0-9]+-[A-Za-z0-9]+|\b\d+\.\d+\.\d+(?:\.\d+)?\b', s_text):
+                    if not re.match(r'^9\.\d+\.', code):
+                        product_codes.add(code)
+        if product_codes:
+            for s in sheets:
+                s_text = f"{s.get('name') or ''} {s.get('title') or ''} {' '.join(s.get('texts', []))}"
+                if any(code in s_text for code in product_codes):
+                    s_lower = s_text.lower()
+                    if any(k in s_lower for k in ('steel', 'base', 'khung', 'cum', 'cụm', 'm06', 'san pham', 'sản phẩm')):
+                        wanted.add(s['id'])
+        # Match explicit transition with Vietnamese verbs: thanh, sang, thành, ->, den, đến, bang, bằng, ve, về, xuong, len
+        num_match = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*(?:thanh|sang|thành|->|den|đến|bang|bằng|ve|về|xuong|len)\s*(\d+(?:[.,]\d+)?)', normalized(request))
+        old_val_cand = None
+        if num_match:
+            old_val_cand = num_match.group(1).replace(',', '.')
+        else:
+            rel_m = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*(?:tang|tăng|keo dai|kéo dài|giam|giảm|cat bot|cắt bớt|them|thêm|bot|bớt)', normalized(request))
+            if rel_m:
+                old_val_cand = rel_m.group(1).replace(',', '.')
+            else:
+                m_single = re.search(r'(?:kich thuoc|chieu dai|chieu cao|chieu rong|chieu day|do day|ct|chi tiet)\s*(\d+(?:[.,]\d+)?)', normalized(request))
+                if m_single:
+                    old_val_cand = m_single.group(1).replace(',', '.')
+
+        if old_val_cand:
+            for s in sheets:
+                s_name = s.get('name') or ''
+                s_title = s.get('title') or ''
+                all_s = f"{s_name} {s_title} {' '.join(s.get('texts', []))}"
+                if old_val_cand in all_s:
+                    wanted.add(s['id'])
+
+        pn_match = re.search(r'(?:chi tiet|ct|stt)\s*(?:so\s*)?([A-Za-z0-9_.-]+)', normalized(request))
+        if pn_match:
+            pn_target = pn_match.group(1).lower()
+            for s in sheets:
+                s_name = s.get('name') or ''
+                s_title = s.get('title') or ''
+                all_s = f"{s_name} {s_title} {' '.join(s.get('texts', []))}".lower()
+                if pn_target in all_s:
+                    wanted.add(s['id'])
+        selected={t["id"] for t in targets};expanded=list(targets);links=[]
+        seed_codes_set = set(impact.get('seed_codes', []))
+
+        def _sheet_relevance(s):
+            sid = s['id']
+            score = 0
+            all_s = f"{s.get('name') or ''} {s.get('title') or ''} {' '.join(s.get('texts', []))}"
+            if old_val_cand and (f"{old_val_cand}mm" in all_s or old_val_cand in all_s):
+                score += 100
+            for n in impact['nodes']:
+                if n['code'] in seed_codes_set:
+                    if sid in n.get('detail_sheets', []):
+                        score += 50
+                    if any(sid in occ.get('sheet_ids', []) for occ in n.get('bom_occurrences', [])):
+                        score += 40
+                    if n['code'] in all_s:
+                        score += 30
+                else:
+                    if sid in n.get('detail_sheets', []):
+                        score += 45
+                    if any(sid in occ.get('sheet_ids', []) for occ in n.get('bom_occurrences', [])):
+                        score += 40
+            s_lower = all_s.lower()
+            if any(k in s_lower for k in ('khung', 'cụm', 'cum', 'tổ hàn', 'to han', 'lắp ráp', 'lap rap', 'xe đẩy', 'xe day')):
+                score += 35
+            return score
+
+        candidate_sheets = [s for s in sheets if s["id"] in wanted and s["id"] not in selected]
+        candidate_sheets.sort(key=_sheet_relevance, reverse=True)
+
+        for sheet in candidate_sheets:
+            score = _sheet_relevance(sheet)
+            if len(expanded) >= 32 and score < 30:
+                break
             codes=[node["code"] for node in impact["nodes"] if sheet["id"] in node["detail_sheets"] or
                    any(sheet['id'] in o['sheet_ids'] for o in node['bom_occurrences']) or
                    any(sheet['id'] in i['sheet_ids'] for i in node.get('native_instances',[]))]
+            if not codes and old_val_cand and old_val_cand in f"{sheet.get('name') or ''} {sheet.get('title') or ''} {' '.join(sheet.get('texts', []))}":
+                codes = sorted(seed_codes_set)
             reason="Liên kết mã chi tiết/chuỗi ghi chú lắp ghép: "+", ".join(codes)
             if sheet['id'] in row_sources:reason='Cùng hàng có nhãn nguồn '+', '.join(g['label'] for g in selected_rows if sheet['id'] in g['sheet_ids'])+'; đối chiếu hình chiếu/công đoạn trước khi sửa.'
             if sheet['id'] in packaging_sources:reason='Khung đóng gói cùng mã sản phẩm; kiểm tra thùng, lớp đệm, lót góc và pallet theo kích thước sau sửa.'

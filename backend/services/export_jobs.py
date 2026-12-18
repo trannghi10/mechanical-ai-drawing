@@ -39,7 +39,11 @@ def _check_revision(document_id, revision_id, preview):
     if digest(path / 'modified.dxf') != data['validation']['output_hash']:
         raise ValueError('Bản sửa đã đổi sau kiểm chứng; cần tạo lại bản sửa.')
     if data['validation'].get('source_hash'):
-        source = storage.folder(document_id) / storage.read_status(document_id)['dxf']
+        base_rev_id = data.get('base_revision_id')
+        if base_rev_id and (storage.folder(document_id)/'revisions'/safe_id(base_rev_id)/'modified.dxf').is_file():
+            source = storage.folder(document_id)/'revisions'/safe_id(base_rev_id)/'modified.dxf'
+        else:
+            source = storage.folder(document_id) / storage.read_status(document_id)['dxf']
         if digest(source) != data['validation']['source_hash']:
             raise ValueError('Nguồn CAD đã đổi; cần phân tích và tạo lại bản sửa.')
     if not preview and (data.get('complete_product_backup') is False or
@@ -61,6 +65,11 @@ it still performs all existing geometry/DIM/BOM/approval readback checks.
     from backend.services.aps_jobs import convert_revision
     with CAD_LOCK:
         path,data=_check_revision(document_id,revision_id,preview)
+        if data.get('execution_mode') == 'autonomous_zero_shot_3d' and scope == 'document':
+            native_dwg = path / 'export' / 'modified.dwg'
+            dwg_hash = (data.get('dwg_validation') or {}).get('dwg_hash')
+            if native_dwg.is_file() and (not dwg_hash or digest(native_dwg) == dwg_hash):
+                return native_dwg
         if not preview:validate_current_process_coverage(document_id,data)
         source,manifest=export_source(document_id,revision_id,data,scope)
         output=path/('export-selection' if manifest else 'export')
@@ -121,15 +130,23 @@ def _run(document_id, revision_id, job_id):
         data.update(status='running', message='Đang chuyển đổi CAD và kiểm tra lại hình học, kích thước, bảng kê.')
         storage.write_json(file, data)
         from backend.services.revision_service import export_dwg, export_dxf
-        if data['format']=='dwg':prepare_aps(document_id,revision_id,data['scope'],data['preview'])
+        if data['format']=='dwg':
+            with CAD_LOCK:
+                _, rev_chk = _check_revision(document_id, revision_id, data['preview'])
+            if rev_chk.get('execution_mode') != 'autonomous_zero_shot_3d':
+                prepare_aps(document_id,revision_id,data['scope'],data['preview'])
         with CAD_LOCK:
             path, _ = _check_revision(document_id, revision_id, data['preview'])
             exporter = export_dwg if data['format'] == 'dwg' else export_dxf
             result = exporter(document_id, revision_id, require_approval=not data['preview'], scope=data['scope'])
             data.update(file=str(result.resolve().relative_to(path.resolve())), file_hash=digest(result))
+            # Do NOT automatically index into SQL database.
+            # SQL archival strictly requires explicit user confirmation via /save-to-sql endpoint.
         data.update(status='ready', message='File đã kiểm chứng và sẵn sàng tải.')
     except Exception as error:
-        message = str(error) if isinstance(error, (ValueError, FileNotFoundError)) else 'Xuất CAD thất bại; bản sửa vẫn được lưu, hãy thử lại.'
+        import traceback
+        traceback.print_exc()
+        message = str(error) if isinstance(error, (ValueError, FileNotFoundError)) else f'Xuất CAD thất bại: {error}'
         data.update(status='failed', message=message)
     finally:
         with _lock:
@@ -178,4 +195,33 @@ def download(document_id, revision_id, job_id):
         raise ValueError('Đường dẫn file xuất không hợp lệ.')
     if not result.is_file() or digest(result) != data['file_hash']:
         raise ValueError('File xuất đã thay đổi hoặc không còn; hãy xuất lại.')
-    return result, ('PREVIEW-backup-' if data['preview'] else 'drawing-backup-') + revision_id[:8] + '.' + data['format']
+    import re
+    try:
+        doc_status = storage.read_status(document_id)
+        raw_name = doc_status.get('filename') or 'drawing'
+    except Exception:
+        raw_name = 'drawing'
+
+    step_num = len(revision.get('history_chain', [])) or 1
+    # Check if a step number was recorded in database
+    try:
+        from backend.services.database_service import connection
+        with connection() as db:
+            row = db.execute(
+                'SELECT dwg_filename, step_number FROM cad_modified_dwgs WHERE document_id = ? AND revision_id = ?',
+                (document_id, revision_id)
+            ).fetchone()
+            if row and row[0] and data['format'] == 'dwg':
+                return result, row[0]
+            if row and row[1]:
+                step_num = row[1]
+    except Exception:
+        pass
+
+    from backend.services.database_service import format_revision_filename
+    dwg_fname = format_revision_filename(raw_name, step_num)
+    if data['format'] == 'dwg':
+        filename = dwg_fname
+    else:
+        filename = Path(dwg_fname).stem + f".{data['format']}"
+    return result, filename

@@ -4,7 +4,7 @@ from cad.catalog import CAD_LOCK,load_document
 from cad.sheets import excluded_regions,discarded,geometry_index
 from backend.services import catalog_service as storage
 
-VERSION=5
+VERSION=12
 
 
 def exclusions(document_id,items):
@@ -17,7 +17,8 @@ def exclusions(document_id,items):
         doc=load_document(str(source))
         regions=excluded_regions(doc);ids=set()
         from cad.sheets import inside
-        indexes={name:geometry_index(str(source),name) for name in {i.get('layout','Model') for i in items}} if regions else {}
+        valid_layouts = set(doc.layouts.names())
+        indexes={name:geometry_index(str(source),name) for name in {i.get('layout','Model') for i in items} if name in valid_layouts} if regions else {}
         for item in items:
             layout=item.get('layout','Model')
             extent=indexes.get(layout,{}).get(item.get('id'))
@@ -62,11 +63,13 @@ def exclusions(document_id,items):
                 if layout!=item.get('layout','Model'):continue
                 p,q=[((v[0]-extent[0])/bw,(v[1]-extent[1])/bh) for v in (a,b)]
                 if not all(-.06<=v<=1.06 for v in p+q):continue
-                if max(abs(p[0]-q[0]),abs(p[1]-q[1]))<.75:continue
-                crosses_horizontal=(min(p[0],q[0])<=.12 and max(p[0],q[0])>=.88 and abs(p[0]-q[0])>=.70)
-                crosses_vertical=(min(p[1],q[1])<=.12 and max(p[1],q[1])>=.88 and abs(p[1]-q[1])>=.70)
-                if (all(min(p[k],q[k])<=.25 and max(p[k],q[k])>=.75 for k in (0,1))
-                        or crosses_horizontal or crosses_vertical):
+                span_x = abs(p[0] - q[0])
+                span_y = abs(p[1] - q[1])
+                if span_x < .40 or span_y < .40:continue
+                crosses_horizontal=(min(p[0],q[0])<=.15 and max(p[0],q[0])>=.85 and span_x>=.65 and span_y>=.45)
+                crosses_vertical=(min(p[1],q[1])<=.15 and max(p[1],q[1])>=.85 and span_y>=.65 and span_x>=.45)
+                opposite_corners = (all(min(p[k],q[k])<=.25 and max(p[k],q[k])>=.75 for k in (0,1)))
+                if (opposite_corners or crosses_horizontal or crosses_vertical or (span_x>=.50 and span_y>=.70) or (span_x>=.70 and span_y>=.50)):
                     ids.add(item['id']);break
         ids.update(r[k] for r in regions for k in ('frame_id','frame_insert') if r.get(k))
         result=dict(**signature,regions=regions,ids=sorted(ids))

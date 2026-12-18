@@ -26,8 +26,8 @@ def extract_entities(container) -> List[Dict[str, Any]]:
 
         try:
             if entity_type == "LINE":
-                item["start"] = [round(float(entity.dxf.start.x), 4), round(float(entity.dxf.start.y), 4)]
-                item["end"] = [round(float(entity.dxf.end.x), 4), round(float(entity.dxf.end.y), 4)]
+                item["start"] = [round(float(entity.dxf.start.x), 4), round(float(entity.dxf.start.y), 4), round(float(getattr(entity.dxf.start, 'z', 0.0)), 4)]
+                item["end"] = [round(float(entity.dxf.end.x), 4), round(float(entity.dxf.end.y), 4), round(float(getattr(entity.dxf.end, 'z', 0.0)), 4)]
 
             elif entity_type in ('XLINE','RAY'):
                 item['start']=list(entity.dxf.start)
@@ -57,14 +57,16 @@ def extract_entities(container) -> List[Dict[str, Any]]:
                     item[key]=entity.dxf.get(key)
 
             elif entity_type == "CIRCLE":
-                item["center"] = [round(float(entity.dxf.center.x), 4), round(float(entity.dxf.center.y), 4)]
+                item["center"] = [round(float(entity.dxf.center.x), 4), round(float(entity.dxf.center.y), 4), round(float(getattr(entity.dxf.center, 'z', 0.0)), 4)]
                 item["radius"] = round(float(entity.dxf.radius), 4)
+                item["extrusion"] = [round(float(v), 4) for v in getattr(entity.dxf, 'extrusion', [0.0, 0.0, 1.0])]
 
             elif entity_type == "ARC":
-                item["center"] = [round(float(entity.dxf.center.x), 4), round(float(entity.dxf.center.y), 4)]
+                item["center"] = [round(float(entity.dxf.center.x), 4), round(float(entity.dxf.center.y), 4), round(float(getattr(entity.dxf.center, 'z', 0.0)), 4)]
                 item["radius"] = round(float(entity.dxf.radius), 4)
                 item["start_angle"] = round(float(entity.dxf.start_angle), 4)
                 item["end_angle"] = round(float(entity.dxf.end_angle), 4)
+                item["extrusion"] = [round(float(v), 4) for v in getattr(entity.dxf, 'extrusion', [0.0, 0.0, 1.0])]
 
             elif entity_type == "LWPOLYLINE":
                 points = []
@@ -85,11 +87,12 @@ def extract_entities(container) -> List[Dict[str, Any]]:
                 item["is_closed"] = bool(getattr(entity, "is_closed", False))
 
             elif entity_type == "ELLIPSE":
-                item["center"] = [round(float(entity.dxf.center.x), 4), round(float(entity.dxf.center.y), 4)]
-                item["major_axis"] = [round(float(entity.dxf.major_axis.x), 4), round(float(entity.dxf.major_axis.y), 4)]
+                item["center"] = [round(float(entity.dxf.center.x), 4), round(float(entity.dxf.center.y), 4), round(float(getattr(entity.dxf.center, 'z', 0.0)), 4)]
+                item["major_axis"] = [round(float(entity.dxf.major_axis.x), 4), round(float(entity.dxf.major_axis.y), 4), round(float(getattr(entity.dxf.major_axis, 'z', 0.0)), 4)]
                 item["ratio"] = round(float(entity.dxf.ratio), 4)
                 item['start_param']=float(entity.dxf.start_param)
                 item['end_param']=float(entity.dxf.end_param)
+                item['extrusion']=list(getattr(entity.dxf, 'extrusion', [0.0, 0.0, 1.0]))
 
             elif entity_type == "SPLINE":
                 cps = []
@@ -144,17 +147,33 @@ def extract_entities(container) -> List[Dict[str, Any]]:
                 text = getattr(entity.dxf, "text", "")
                 item["text"] = text or (str(val) if val is not None else "")
                 item["actual_measurement"] = val
+                raw_dimtype = entity.dxf.get('dimtype', 0) if hasattr(entity, 'dxf') else 0
+                is_arc = ((raw_dimtype & 15) == 8) or ('\\U+2312' in text) or ('⌒' in text) or ('\u2312' in text)
                 measured=entity.get_measurement()
-                if entity.dxf.dimtype & 15==1:
+                is_large_span_linear = False
+                if is_arc:
+                    if val is not None:
+                        measured = val
+                    elif entity.dxf.hasattr('actual_measurement') and entity.dxf.actual_measurement > 0:
+                        measured = entity.dxf.actual_measurement
+                elif entity.dxf.dimtype & 15==1:
                     import math
                     measured=math.dist(entity.dxf.defpoint2,entity.dxf.defpoint3)
+                elif entity.dxf.dimtype & 15 in (2, 5):
+                    if hasattr(entity.dxf, 'defpoint2') and hasattr(entity.dxf, 'defpoint3'):
+                        import math
+                        span = math.dist(entity.dxf.defpoint2, entity.dxf.defpoint3)
+                        if span >= 50.0:
+                            measured = span
+                            is_large_span_linear = True
                 if isinstance(measured,(int,float)):
                     item['geometric_measurement']=float(measured)
                     item['linear_factor']=float(entity.override().get('dimlfac',1))
                     item['scaled_measurement']=abs(measured*item['linear_factor'])
-                item["dimtype"] = getattr(entity, "dimtype", None)
+                item["dimtype"] = raw_dimtype
+                item["dimension_type"] = 8 if is_arc else (1 if is_large_span_linear else (raw_dimtype & 15))
                 if hasattr(entity.dxf, "defpoint"):
-                    item["defpoint"] = [round(float(entity.dxf.defpoint.x), 4), round(float(entity.dxf.defpoint.y), 4)]
+                    item["defpoint"] = [round(float(entity.dxf.defpoint.x), 4), round(float(entity.dxf.defpoint.y), 4), round(float(getattr(entity.dxf.defpoint, 'z', 0.0)), 4)]
                 for dp_key in ('defpoint2', 'defpoint3', 'defpoint4', 'defpoint5', 'text_midpoint'):
                     if entity.dxf.hasattr(dp_key):
                         pt = entity.dxf.get(dp_key)

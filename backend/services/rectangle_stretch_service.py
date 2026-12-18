@@ -76,8 +76,9 @@ def preview(document_id,job_id,polyline_handle,dimension_handle,*,provider='auto
     from ezdxf.addons.drawing import RenderContext,Frontend,svg,layout
     from ezdxf.addons.drawing.config import Configuration,ColorPolicy,BackgroundPolicy
     from cad.catalog import CAD_LOCK
+    from cad.renderer_patch import enhance_svg_stroke_weights
     with CAD_LOCK:
         backend=svg.SVGBackend()
-        frontend=Frontend(RenderContext(d),backend,config=Configuration(color_policy=ColorPolicy.BLACK,background_policy=BackgroundPolicy.WHITE))
+        frontend=Frontend(RenderContext(d),backend,config=Configuration(color_policy=ColorPolicy.COLOR,background_policy=BackgroundPolicy.WHITE))
         frontend.set_background('#ffffff');frontend.draw_entities([d.entitydb[polyline_handle],d.entitydb[dimension_handle]]);backend.finalize()
-        return backend.get_string(layout.Page(180,110))
+        return enhance_svg_stroke_weights(backend.get_string(layout.Page(180,110)))

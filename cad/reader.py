@@ -7,6 +7,7 @@ import ezdxf
 
 from cad.converter import converter_path, DWGConverter
 from cad.entities import extract_entities, extract_all_blocks
+from cad.safe_loader import safe_readfile
 
 CACHE_ROOT=Path(__file__).resolve().parents[1]/'storage'/'cache_dxf'
 
@@ -77,7 +78,7 @@ class DXFReader:
     def load(self):
         """Nạp tài liệu CAD Drawing."""
         if self._doc is None:
-            self._doc = ezdxf.readfile(self._dxf_path)
+            self._doc = safe_readfile(self._dxf_path)
         return self._doc
 
     def get_modelspace(self):

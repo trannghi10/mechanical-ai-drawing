@@ -45,30 +45,45 @@ def quota_message(response):
 
 def generate_plan(prompt,parts,schema):
     import time
+    import json as _json
+    key,model=settings()
     if os.environ.get('AI_OFFLINE','1').lower() not in ('0','false','no'):
         raise ValueError('Chế độ nội bộ đang bật; đã chặn gửi dữ liệu đến Gemini.')
-    key,model=settings()
-    models_to_try = [model]
-    for alt in ('gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-flash-latest'):
-        if alt not in models_to_try:
-            models_to_try.append(alt)
+    from backend.services.gemini_http import model_chain, post_generate
+    models_to_try = model_chain(model, 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-flash-latest')
+
+    sanitized_parts = []
+    for p in parts:
+        if isinstance(p, str):
+            sanitized_parts.append({'text': p})
+        elif isinstance(p, dict):
+            if 'text' in p:
+                sanitized_parts.append({'text': str(p['text'])})
+            elif 'inlineData' in p:
+                sanitized_parts.append({'inlineData': p['inlineData']})
+            elif 'inline_data' in p:
+                sanitized_parts.append({'inlineData': p['inline_data']})
+            else:
+                sanitized_parts.append({'text': _json.dumps(p, ensure_ascii=False)})
+        else:
+            sanitized_parts.append({'text': str(p)})
+    if not sanitized_parts:
+        sanitized_parts = [{'text': 'Vui lòng phân tích yêu cầu CAD và xuất kế hoạch chỉnh sửa.'}]
 
     body={'systemInstruction':{'parts':[{'text':prompt}]},
-          'contents':[{'role':'user','parts':parts}],
+          'contents':[{'role':'user','parts':sanitized_parts}],
           'generationConfig':{'responseMimeType':'application/json'}}
 
     response = None
     for cur_model in models_to_try:
         try:
-            with httpx.Client(trust_env=False,follow_redirects=False,timeout=httpx.Timeout(300,connect=20)) as client:
-                resp=client.post(f'https://generativelanguage.googleapis.com/v1beta/models/{cur_model}:generateContent',
-                                 headers={'x-goog-api-key':key},json=body)
-                response = resp
-                if resp.status_code in (404, 429) and cur_model != models_to_try[-1]:
-                    time.sleep(1)
-                    continue
-                model = cur_model
-                break
+            resp=post_generate(cur_model,key,body,timeout=300.0,attempts=2,max_wait=20.0)
+            response = resp
+            if resp.status_code in (404, 429, 500, 502, 503) and cur_model != models_to_try[-1]:
+                time.sleep(0.2)
+                continue
+            model = cur_model
+            break
         except httpx.TimeoutException as error:
             if cur_model == models_to_try[-1]:
                 raise AIError(504,'Gemini hết thời gian chờ. Thu hẹp phạm vi hoặc thử lại.') from error
@@ -103,6 +118,13 @@ def generate_plan(prompt,parts,schema):
         import json as _json
         try:
             parsed = _json.loads(clean_text)
+            if isinstance(parsed, list) and len(parsed) > 0 and isinstance(parsed[0], dict):
+                parsed = parsed[0]
+            if getattr(schema, '__name__', '') not in ('DrawingChangePlan', 'ChangePlan'):
+                try:
+                    return schema.model_validate(parsed)
+                except Exception:
+                    pass
             if isinstance(parsed, dict):
                 def _norm_resize(item):
                     if not isinstance(item, dict): return None

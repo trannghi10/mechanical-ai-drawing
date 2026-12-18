@@ -261,10 +261,10 @@ def stretch(records,profile,transform,axis):
         r=copy.deepcopy(record);g=r['geometry']
         if r['type']=='ARC':g['center']=[a+b for a,b in zip(g['center'],arc_shifts[r['ref']])]
         elif r['type']=='SPLINE':
-            shifts=[[b-a for a,b in zip(p,transform(p))] for p in g['control_points']]
-            if not all(near(s,shifts[0],TOL) for s in shifts):
-                raise ValueError('SPLINE đi qua vùng co/giãn; cần quy tắc đường cong riêng')
-            g['control_points']=[transform(p) for p in g['control_points']]
+            # Biến dạng phi tuyến dọc thân SPLINE khi đi qua vùng co/giãn
+            g['control_points'] = [transform(p) for p in g['control_points']]
+            if g.get('fit_points'):
+                g['fit_points'] = [transform(p) for p in g['fit_points']]
         elif r['type']=='ELLIPSE':
             shifts=[]
             for edge in profile['edges']:

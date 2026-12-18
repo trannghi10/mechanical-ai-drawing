@@ -68,14 +68,14 @@ def preserved_snapshot(entity):
                        for p in entity.pattern.lines] if entity.pattern else [])
 
 
-def snapshot(entity):
-    if entity.dxftype() != 'HATCH' or entity.dxf.associative or entity.has_extension_dict or entity.get_reactors():
+def snapshot(entity, allow_boundary_refs=True):
+    if entity.dxftype() != 'HATCH' or entity.has_extension_dict or entity.get_reactors():
         raise ValueError('HATCH association chưa hỗ trợ dịch chuyển')
     if not near(list(entity.dxf.extrusion), [0, 0, 1]) or entity.gradient:
         raise ValueError('HATCH OCS/gradient chưa hỗ trợ')
     paths = []
     for path in entity.paths:
-        if path.source_boundary_objects:
+        if path.source_boundary_objects and not allow_boundary_refs:
             raise ValueError('HATCH cần đường kín thẳng không association')
         ends = None
         if hasattr(path, 'vertices'):

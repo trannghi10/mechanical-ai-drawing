@@ -4,7 +4,7 @@ from ezdxf.tools.text import split_mtext_string
 
 def patch(raw, text):
     if '\n' in text or '\r' in text:
-        raise ValueError('Dùng mã MTEXT \\P thay newline')
+        text = text.replace('\r\n', r'\P').replace('\n', r'\P').replace('\r', r'\P')
     markers = [i for i in range(0, len(raw), 2) if raw[i].strip() == b'100' and raw[i+1].strip() == b'AcDbMText']
     if len(markers) != 1:
         raise ValueError('MTEXT chưa có subclass nội dung duy nhất')

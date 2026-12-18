@@ -26,9 +26,9 @@ def strict_schema(value):
 
 
 def generate_plan(prompt,parts,schema):
+    key,model=settings()
     if os.environ.get('AI_OFFLINE','1').lower() not in ('0','false','no'):
         raise ValueError('Chế độ nội bộ đang bật; đã chặn gửi dữ liệu đến OpenAI.')
-    key,model=settings()
     content=[]
     for part in parts:
         if 'text' in part:content.append({'type':'input_text','text':part['text']})
