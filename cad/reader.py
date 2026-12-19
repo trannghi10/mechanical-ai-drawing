@@ -4,6 +4,7 @@ import hashlib
 import shutil
 import tempfile
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 
 from cad.converter import converter_path, DWGConverter
 from cad.entities import extract_entities, extract_all_blocks

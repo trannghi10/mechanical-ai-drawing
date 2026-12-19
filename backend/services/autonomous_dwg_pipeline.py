@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 import re
 import shutil
 import threading
@@ -5747,6 +5748,10 @@ def _propagate_edits_across_all_dwg_sheets(
     except Exception as up_err:
         logger.warning("Unhandled-pair planning skipped: %s", up_err)
     try:
+        _label_only_dims_to_stretches(doc, edit_batch)
+    except Exception as lo_err:
+        logger.warning("Label-only dimension guard skipped: %s", lo_err)
+    try:
         _fill_empty_scopes(doc, msp, edit_batch)
     except Exception as fs_err:
         logger.warning("Empty-scope fill skipped: %s", fs_err)
@@ -5818,6 +5823,10 @@ def _propagate_edits_across_all_dwg_sheets(
         _plan_feature_position_moves(doc, msp, edit_batch, views_list, extra_dim_meta, extra_dim_to_sheet, dim_handle_to_sheet)
     except Exception as fp_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Feature-position move planning skipped: %s", fp_err)
+    try:
+        _plan_sheet_thickness_skins(doc, msp, edit_batch, sheet_list, request_text)
+    except Exception as sk_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Sheet-thickness skin planning skipped: %s", sk_err)
     try:
         kept_tu = [t for t in (edit_batch.get("text_updates") or [])
                    if not _is_revision_history_note(doc, msp, str(t.get("handle") or ""))]
@@ -6923,6 +6932,44 @@ def _pure_numeric_override(raw_txt: str) -> Optional[float]:
     return v if v > 0 else None
 
 
+def _label_only_dims_to_stretches(doc: Any, edit_batch: Dict[str, Any]) -> None:
+    """Kích thước ghi đè chữ (thường ở hình 3D isometric, ghi xiên 30°) mà bước đồng bộ chữ đổi số chỉ vì TRÙNG GIÁ TRỊ,
+    trong khi không bước nào kéo hình của nó: nếu chữ cũ đúng bằng số đo thật thì đổi chữ sẽ làm bản vẽ ghi 33 mà hình
+    vẫn 32 — và thường đó là chi tiết khác cùng cỡ. Bỏ lệnh đổi chữ đó, giữ số và hình như cũ."""
+    ue_h = {str(u.get("target_dim_handle") or "").upper() for u in edit_batch.get("universal_dimension_edits") or []}
+    geo_blob = json.dumps({k: edit_batch.get(k) for k in ("isometric_stretches", "block_deformations", "stretches",
+                                                         "skin_offsets", "point_moves")}, ensure_ascii=False).upper()
+    num_rx = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
+    kept, dropped = [], []
+    for tu in edit_batch.get("text_updates") or []:
+        h = str(tu.get("handle") or "").split("#", 1)[0].upper()
+        m_old = num_rx.match(str(tu.get("old_text") or ""))
+        m_new = num_rx.match(str(tu.get("new_text") or ""))
+        ent = doc.entitydb.get(h) if h else None
+        if (not h or h in ue_h or h in geo_blob or not (m_old and m_new) or ent is None
+                or ent.dxftype() != "DIMENSION" or (ent.dimtype & 7) not in (0, 1)):
+            kept.append(tu)
+            continue
+        old_v = float(m_old.group(1))
+        try:
+            meas = float(ent.get_measurement())
+            lfac = float(ent.get_dim_style().dxf.get("dimlfac", 1.0) or 1.0)
+            try:
+                lfac = float(ent.override().get("dimlfac", lfac) or lfac)
+            except Exception:
+                pass
+        except Exception:
+            kept.append(tu)
+            continue
+        if abs(meas * lfac - old_v) > 0.06:
+            kept.append(tu)  # chữ ghi tay vốn khác hình (cố ý): đổi chữ là đúng
+            continue
+        dropped.append(h)
+    if dropped:
+        edit_batch["text_updates"] = kept
+        logger.info("Dropped label-only updates on dimensions whose geometry is not edited: %s", dropped)
+
+
 def _plan_unhandled_focus_pairs(doc: Any, edit_batch: Dict[str, Any], request_text: str,
                                 understanding_focus: Dict[float, Set[str]]) -> None:
     """Câu nhiều thay đổi: mỗi cặp "A thành B" mà AI đã xác định đúng kích thước của đặc trưng được gọi tên nhưng các bước
@@ -7642,6 +7689,390 @@ def _plan_feature_position_moves(
     edit_batch["dimension_verifications"] = verifs
     edit_batch["dimension_handles_to_refresh"] = refresh
     logger.info("Feature-position edits: %s -> dời %d đối tượng lỗ/rãnh", handled, len(moves))
+
+
+_SKIN_TYPES = ("LINE", "ARC", "CIRCLE", "ELLIPSE", "SPLINE", "LWPOLYLINE")
+
+
+def _curve_samples(ent: Any, max_seg: float) -> List[Tuple[float, float]]:
+    """Điểm rải đều dọc một nét cong/thẳng (để đo khoảng cách giữa hai nét)."""
+    try:
+        from ezdxf import path as ezpath
+        p = ezpath.make_path(ent)
+        pts = [(float(v.x), float(v.y)) for v in p.flattening(distance=0.02, segments=8)]
+    except Exception:
+        return []
+    if len(pts) < 2:
+        return pts
+    out: List[Tuple[float, float]] = [pts[0]]
+    for a, b in zip(pts, pts[1:]):
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        n = max(1, int(seg / max_seg))
+        for k in range(1, n + 1):
+            out.append((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n))
+    return out
+
+
+def _dist_to_polyline(p: Tuple[float, float], poly: List[Tuple[float, float]]) -> float:
+    best = float("inf")
+    px, py = p
+    for (ax, ay), (bx, by) in zip(poly, poly[1:]):
+        dx, dy = bx - ax, by - ay
+        L2 = dx * dx + dy * dy
+        t = 0.0 if L2 < 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+        qx, qy = ax + t * dx, ay + t * dy
+        d = math.hypot(px - qx, py - qy)
+        if d < best:
+            best = d
+    return best
+
+
+def _bridge_lines(sheet_ends: List[Tuple[str, Tuple[float, float], Tuple[float, float]]],
+                  mv_pts: List[Tuple[float, float]], ref_pts: List[Tuple[float, float]], t_old: float,
+                  skip: Set[str]) -> List[str]:
+    """Vạch ngắn (~độ dày) nối nét dời với nét giữ ở GIỮA nét (không phải đầu mút)."""
+    out = []
+    for h2, q0, q1 in sheet_ends:
+        if h2 in skip:
+            continue
+        ln = math.hypot(q1[0] - q0[0], q1[1] - q0[1])
+        if not (0.5 * t_old <= ln <= 1.6 * t_old):
+            continue
+        d0m, d1m = _dist_to_polyline(q0, mv_pts), _dist_to_polyline(q1, mv_pts)
+        d0r, d1r = _dist_to_polyline(q0, ref_pts), _dist_to_polyline(q1, ref_pts)
+        if (d0m <= 0.05 and d1r <= 0.05) or (d1m <= 0.05 and d0r <= 0.05):
+            out.append(h2)
+    return out
+
+
+def _thickness_intent(request_text: str) -> bool:
+    """Yêu cầu là đổi độ dày: nói rõ "dày"/"thk"/"t=", hoặc chỉ ghi số "đổi X thành Y" không nêu kích thước nào khác."""
+    low = str(request_text or "").lower()
+    if re.search(r"dày|\bthk\b|\bt\s*=|\bdo day\b|\bbe day\b|\bchieu day\b", low):
+        return True
+    norm = _norm_vn(request_text or "")
+    stop = {"doi", "thay", "tu", "thanh", "sang", "mm", "cm", "la", "len", "xuong", "tat", "ca", "toan", "bo", "het",
+            "cac", "so", "gia", "tri", "ban", "ve", "file", "trong", "cho", "hay", "giup", "minh", "em", "anh"}
+    return all(tok in stop for tok in re.findall(r"[a-z]+", norm))
+
+
+def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], sheet_list: Optional[List[Dict[str, Any]]],
+                                request_text: str = "") -> None:
+    """Đổi độ dày tấm thể hiện bằng NÉT ĐÔI song song (mặt trong / mặt ngoài) trên mọi hình chiếu, kể cả chỗ không ghi số.
+
+    Tấm uốn/dập/cuốn được vẽ bằng hai nét cách nhau đúng độ dày. Đổi độ dày (vd 2 -> 3) mà chỉ đổi số ghi hoặc chữ ghi chú thì
+    hình vẫn giữ khoảng 2: đo lại sai, các hình chiếu không đồng bộ. Ở mỗi tờ có thay đổi độ dày (có kích thước độ dày, hoặc
+    ghi chú / quy cách vật tư đổi độ dày), tìm mọi cặp nét song song cách nhau ~độ dày cũ; giữ nét mang kích thước bao (hoặc
+    nét dài hơn), đặt lại nét kia cách đúng độ dày mới (plugin: skin_offsets). Nét nắp hai đầu và chân kích thước đi theo.
+    """
+    if not _thickness_intent(request_text):
+        return  # đổi chiều dài / khoảng cách nhỏ: không phải độ dày tấm
+    ues = list(edit_batch.get("universal_dimension_edits") or [])
+    tus = list(edit_batch.get("text_updates") or [])
+    sheets = [s for s in (sheet_list or []) if isinstance(s, dict) and s.get("bbox") and len(s["bbox"]) >= 4]
+    if not sheets:
+        return
+
+    def _sheet_of(x: float, y: float) -> Optional[Dict[str, Any]]:
+        best = None
+        for s in sheets:
+            b = s["bbox"]
+            if b[0] <= x <= b[2] and b[1] <= y <= b[3]:
+                area = (b[2] - b[0]) * (b[3] - b[1])
+                if best is None or area < best[0]:
+                    best = (area, s)
+        return best[1] if best else None
+
+    # 1) Cặp độ dày (cũ -> mới) và các tờ chịu ảnh hưởng
+    pair_votes: Dict[Tuple[float, float], int] = {}
+    affected: Dict[str, Dict[str, Any]] = {}
+    thick_ue_by_dim: Dict[str, Dict[str, Any]] = {}
+    ue_sheet_ids: Set[str] = set()
+    for ue in ues:
+        dh = str(ue.get("target_dim_handle") or "").upper()
+        d_ent = doc.entitydb.get(dh)
+        if d_ent is None or d_ent.dxftype() != "DIMENSION":
+            continue
+        try:
+            shown = _shown_measurement(doc, d_ent)
+        except Exception:
+            shown = None
+        try:
+            meas = float(d_ent.get_measurement())
+        except Exception:
+            continue
+        old_v = round(float(shown), 2) if shown is not None else round(meas, 2)
+        new_v = float(ue.get("new_measurement") or 0.0)
+        if not (0.3 <= old_v <= 12.0 and 0.3 <= new_v <= 12.0) or abs(new_v - old_v) < 0.05:
+            continue
+        old_nom = float(round(old_v)) if abs(old_v - round(old_v)) <= 0.3 else old_v
+        pair_votes[(old_nom, new_v)] = pair_votes.get((old_nom, new_v), 0) + 1
+        mp = d_ent.dxf.get("text_midpoint") or d_ent.dxf.get("defpoint")
+        sh = _sheet_of(float(mp.x), float(mp.y)) if mp is not None else None
+        if sh:
+            affected[str(sh.get("id"))] = sh
+            ue_sheet_ids.add(str(sh.get("id")))
+        thick_ue_by_dim[dh] = ue
+    num_rx = re.compile(r"(?<![0-9.])(\d+(?:\.\d+)?)(?![0-9.])")
+    for tu in tus:
+        ot, nt = str(tu.get("old_text") or ""), str(tu.get("new_text") or "")
+        on = [float(x) for x in num_rx.findall(ot)]
+        nn = [float(x) for x in num_rx.findall(nt)]
+        if len(on) != len(nn):
+            continue
+        diffs = [(a, b) for a, b in zip(on, nn) if abs(a - b) > 1e-6]
+        if len(diffs) != 1 or not (0.3 <= diffs[0][0] <= 12.0):
+            continue
+        ent = doc.entitydb.get(str(tu.get("handle") or "").split("#", 1)[0].upper())
+        ins = getattr(getattr(ent, "dxf", None), "insert", None) if ent is not None else None
+        if ins is None:
+            continue
+        pair_votes[diffs[0]] = pair_votes.get(diffs[0], 0) + 1
+        sh = _sheet_of(float(ins.x), float(ins.y))
+        if sh:
+            affected[str(sh.get("id"))] = sh
+    if not pair_votes or not affected:
+        return
+    (t_old, t_new), _ = max(pair_votes.items(), key=lambda kv: kv[1])
+    # Cùng chi tiết ở tờ khác (công đoạn trước/sau, hình chiếu riêng) dù tờ đó không ghi số độ dày: nhận theo mã chi tiết
+    # (8.1.08293) hoặc tên chi tiết (trước dấu ngoặc) của tờ đã có thay đổi
+    def _part_keys(s: Dict[str, Any]) -> Set[str]:
+        nm = str(s.get("name") or "")
+        keys = {"code:" + c for c in re.findall(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?", nm)}
+        base = _norm_vn(nm.split("(")[0]).strip()
+        if len(base.split()) >= 2:
+            keys.add("name:" + base)
+        return keys
+    aff_keys: Set[str] = set()
+    for s_id_k in ue_sheet_ids:  # chỉ tờ CHI TIẾT có kích thước độ dày được sửa (không lan từ bảng vật tư tờ lắp ráp)
+        aff_keys |= _part_keys(affected[s_id_k])
+    if aff_keys:
+        for s in sheets:
+            sid_x = str(s.get("id") or "")
+            if sid_x and sid_x not in affected and str(s.get("kind") or "sheet") == "sheet" and (_part_keys(s) & aff_keys):
+                affected[sid_x] = s
+    if abs(t_new - t_old) < 0.05:
+        return
+
+    # Tờ bị gạch hủy: bỏ
+    try:
+        from cad.discard_marks import single_slash_regions
+        cancelled = [tuple(float(v) for v in r["bbox"][:4]) for r in single_slash_regions(doc)
+                     if str(r.get("layout") or "Model").lower() == "model" and r.get("bbox")]
+    except Exception:
+        cancelled = []
+
+    dims_all = [d for d in msp.query("DIMENSION")]
+    all_skin: List[Tuple[Any, Tuple[float, float, float, float]]] = []
+    for ent in msp.query(" ".join(_SKIN_TYPES)):
+        try:
+            bb = _dxf_entity_bbox(ent, doc=doc)
+        except Exception:
+            bb = None
+        if bb:
+            all_skin.append((ent, bb))
+    all_ends: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
+    for e2 in msp.query("LINE LWPOLYLINE ARC SPLINE"):
+        try:
+            p2 = _curve_samples(e2, 1e9)
+        except Exception:
+            continue
+        if p2:
+            all_ends.append((str(e2.dxf.handle).upper(), p2[0], p2[-1]))
+    ops: List[Dict[str, Any]] = []
+    drop_ue_dims: Set[str] = set()
+    lo_d, hi_d = 0.65 * t_old, 1.35 * t_old
+    max_seg = max(0.5, t_old * 0.75)
+
+    for sid, sh in affected.items():
+        b = sh["bbox"]
+        cx_s, cy_s = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
+        if any(c[0] <= cx_s <= c[2] and c[1] <= cy_s <= c[3] for c in cancelled):
+            continue
+        curves: List[Tuple[str, Any, Tuple[float, float, float, float], List[Tuple[float, float]], float]] = []
+        for ent, bb in all_skin:
+            if not (b[0] <= bb[0] and bb[2] <= b[2] and b[1] <= bb[1] and bb[3] <= b[3]):
+                continue
+            ext = max(bb[2] - bb[0], bb[3] - bb[1])
+            if ext < 6.0 * t_old or ext > 0.9 * max(b[2] - b[0], b[3] - b[1]):
+                continue  # nét nắp ngắn / khung tờ
+            pts = _curve_samples(ent, max_seg)
+            if len(pts) < 2:
+                continue
+            length = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:]))
+            curves.append((str(ent.dxf.handle).upper(), ent, bb, pts, length))
+        if len(curves) < 2:
+            continue
+        # Đầu mút mọi nét trong tờ (để tìm nét nắp nối vào đầu nét đôi)
+        sheet_ends = [x for x in all_ends if b[0] <= x[1][0] <= b[2] and b[1] <= x[1][1] <= b[3]]
+
+        # Chân kích thước trên từng nét (để biết nét nào mang kích thước bao)
+        def _dim_feet(d: Any) -> List[Tuple[float, float]]:
+            out_f = []
+            for att in ("defpoint2", "defpoint3", "defpoint4", "defpoint5"):
+                v = d.dxf.get(att)
+                if v is not None and (abs(float(v.x)) + abs(float(v.y))) > 1e-9:
+                    out_f.append((float(v.x), float(v.y)))
+            return out_f
+        sheet_dims = []
+        for d in dims_all:
+            mp = d.dxf.get("text_midpoint")
+            if mp is not None and b[0] <= float(mp.x) <= b[2] and b[1] <= float(mp.y) <= b[3]:
+                sheet_dims.append(d)
+
+        used: Set[str] = set()
+        cand_pairs: List[Tuple[float, int, int, float]] = []
+        for i in range(len(curves)):
+            hi_, ei, bi, pi, li = curves[i]
+            for j in range(i + 1, len(curves)):
+                hj, ej, bj, pj, lj = curves[j]
+                if bi[0] - hi_d > bj[2] or bj[0] - hi_d > bi[2] or bi[1] - hi_d > bj[3] or bj[1] - hi_d > bi[3]:
+                    continue
+                if min(li, lj) / max(li, lj, 1e-9) < 0.7:
+                    continue
+                def _gaps(src: List[Tuple[float, float]], dst: List[Tuple[float, float]]) -> List[float]:
+                    n = len(src)
+                    core = src[int(n * 0.12): max(int(n * 0.12) + 1, int(n * 0.88))]
+                    return [_dist_to_polyline(p, dst) for p in core[:: max(1, len(core) // 24)]]
+                g1 = _gaps(pi, pj)
+                g2 = _gaps(pj, pi)
+                g = sorted(g1 + g2)
+                if len(g) < 4:
+                    continue
+                med = g[len(g) // 2]
+                spread = g[int(len(g) * 0.9)] - g[int(len(g) * 0.1)]
+                if lo_d <= med <= hi_d and spread <= 0.3 * t_old:
+                    cand_pairs.append((spread, i, j, med))
+        cand_pairs.sort()
+        for spread, i, j, med in cand_pairs:
+            hi_, hj = curves[i][0], curves[j][0]
+            if hi_ in used or hj in used:
+                continue
+            def _feet_on(k: int) -> List[str]:
+                pk = curves[k][3]
+                hits = []
+                for d in sheet_dims:
+                    if any(_dist_to_polyline(f, pk) <= 0.15 for f in _dim_feet(d)):
+                        hits.append(str(d.dxf.handle).upper())
+                return hits
+            fi, fj = _feet_on(i), _feet_on(j)
+            thick_dims = {h for h in set(fi) & set(fj)}
+            score_i = len(set(fi) - thick_dims) * 1000 + curves[i][4]
+            score_j = len(set(fj) - thick_dims) * 1000 + curves[j][4]
+            keep, move = (i, j) if score_i >= score_j else (j, i)
+            mv_h = curves[move][0]
+            used.update({hi_, hj})
+            # Cặp nét có kích thước độ dày mà bước hiểu yêu cầu KHÔNG chọn sửa -> chi tiết khác, giữ nguyên
+            if thick_dims and not (thick_dims & set(thick_ue_by_dim)):
+                continue
+            # Cặp cạnh THẲNG đã có kích thước độ dày được sửa: lệnh kéo kích thước (có neo, giữ tổng chồng lớp) đã lo
+            if curves[i][1].dxftype() == "LINE" and curves[j][1].dxftype() == "LINE" and (thick_dims & set(thick_ue_by_dim)):
+                continue
+            mv_pts = curves[move][3]
+            ends = [mv_pts[0], mv_pts[-1]]
+            neighbors = []
+            for h2, q0, q1 in sheet_ends:
+                if h2 in (hi_, hj):
+                    continue
+                if any(math.hypot(e[0] - q[0], e[1] - q[1]) <= 0.05 for e in ends for q in (q0, q1)):
+                    neighbors.append(h2)
+            for bh in _bridge_lines(sheet_ends, mv_pts, curves[keep][3], t_old, {hi_, hj} | set(neighbors)):
+                neighbors.append(bh)
+            ops.append({
+                "handle": mv_h,
+                "ref_handle": curves[keep][0],
+                "distance": round(float(t_new), 4),
+                "neighbor_handles": neighbors,
+                "dim_handles": sorted(set(_feet_on(move))),
+                "_thick": sorted(thick_dims & set(thick_ue_by_dim)),
+            })
+            drop_ue_dims.update(thick_dims & set(thick_ue_by_dim))
+
+        # Lượt 2: nét đôi mà một phía vẽ liền (polyline dài) còn phía kia gồm nhiều đoạn rời (cung + thẳng + cung). Đoạn
+        # ngắn nằm cách đều nét dài ~độ dày cũ -> tự dời ra thêm cho đủ độ dày mới (mode "self").
+        moved_here = {o["handle"] for o in ops}
+        for i in range(len(curves)):
+            hi_, ei, bi, pi, li = curves[i]
+            if hi_ in used:
+                continue
+            best_p = None
+            for j in range(len(curves)):
+                if j == i:
+                    continue
+                hj, ej, bj, pj, lj = curves[j]
+                if hj in moved_here or lj < li * 1.3:
+                    continue
+                if bi[0] - hi_d > bj[2] or bj[0] - hi_d > bi[2] or bi[1] - hi_d > bj[3] or bj[1] - hi_d > bi[3]:
+                    continue
+                n = len(pi)
+                core = pi[int(n * 0.12): max(int(n * 0.12) + 1, int(n * 0.88))]
+                g = sorted(_dist_to_polyline(p, pj) for p in core[:: max(1, len(core) // 24)])
+                if len(g) < 3:
+                    continue
+                med = g[len(g) // 2]
+                spread = g[int(len(g) * 0.9)] - g[int(len(g) * 0.1)]
+                if lo_d <= med <= hi_d and spread <= 0.3 * t_old and (best_p is None or spread < best_p[0]):
+                    best_p = (spread, j, med)
+            if best_p is None:
+                continue
+            feet_i = []
+            for d in sheet_dims:
+                if any(_dist_to_polyline(f, pi) <= 0.15 for f in _dim_feet(d)):
+                    feet_i.append(str(d.dxf.handle).upper())
+            pj_pts = curves[best_p[1]][3]
+            non_thick = [h for h in feet_i
+                         if not any(_dist_to_polyline(f, pj_pts) <= 0.15 for f in _dim_feet(doc.entitydb.get(h)))]
+            if non_thick:
+                continue  # đoạn ngắn mang kích thước bao: dời nó sẽ đổi kích thước bao
+            spanning = set(feet_i) - set(non_thick)
+            if spanning and not (spanning & set(thick_ue_by_dim)):
+                continue  # kích thước độ dày của chi tiết không được yêu cầu
+            if ei.dxftype() == "LINE" and (set(feet_i) & set(thick_ue_by_dim)):
+                continue  # cạnh thẳng có kích thước độ dày được sửa: lệnh kéo kích thước đã lo
+            used.add(hi_)
+            ends = [pi[0], pi[-1]]
+            neighbors = [h2 for h2, q0, q1 in sheet_ends if h2 != hi_ and
+                         any(math.hypot(e[0] - q[0], e[1] - q[1]) <= 0.05 for e in ends for q in (q0, q1))]
+            neighbors += _bridge_lines(sheet_ends, pi, pj_pts, t_old, {hi_} | set(neighbors))
+            thick_here = sorted(set(feet_i) & set(thick_ue_by_dim))
+            ops.append({
+                "handle": hi_,
+                "ref_handle": curves[best_p[1]][0],
+                "distance": round(float(t_new), 4),
+                "mode": "self",
+                "neighbor_handles": neighbors,
+                "dim_handles": sorted(set(feet_i)),
+                "_thick": thick_here,
+            })
+            drop_ue_dims.update(thick_here)
+
+    # Nét đã thuộc lệnh kéo kích thước KHÁC (không bị thay bằng nét đôi) thì không động lần hai
+    kept_scope: Set[str] = {
+        str(h).upper()
+        for ue in ues if str(ue.get("target_dim_handle") or "").upper() not in drop_ue_dims
+        for h in (ue.get("scope_entity_handles") or [])
+    }
+    ops = [o for o in ops if o["_thick"] or o["handle"] not in kept_scope]
+    for o in ops:
+        o.pop("_thick", None)
+    if not ops:
+        return
+    # Nét nắp không được là nét đôi đang dời ở lệnh khác
+    moved_set = {o["handle"] for o in ops}
+    for o in ops:
+        o["neighbor_handles"] = [h for h in o["neighbor_handles"] if h not in moved_set]
+    edit_batch["skin_offsets"] = ops
+    if drop_ue_dims:
+        edit_batch["universal_dimension_edits"] = [
+            u for u in ues if str(u.get("target_dim_handle") or "").upper() not in drop_ue_dims
+        ]
+        soft = list(edit_batch.get("soft_dimension_verifications") or [])
+        hard = []
+        for v in edit_batch.get("dimension_verifications") or []:
+            (soft if str(v.get("handle") or "").upper() in drop_ue_dims else hard).append(v)
+        edit_batch["dimension_verifications"] = hard
+        edit_batch["soft_dimension_verifications"] = soft
+    logger.info("Sheet thickness %s -> %s: %d skin offsets on %d sheets", t_old, t_new, len(ops), len(affected))
 
 
 def _plan_iso_closed_body_stretch(
@@ -8958,9 +9389,20 @@ def _synchronize_all_drawing_texts(
     if sheet_records:
         act_y0 = min(float(r["bbox"][1]) for r in sheet_records) - 250.0
         act_y1 = max(float(r["bbox"][3]) for r in sheet_records) + 250.0
+        # Tờ bị người vẽ gạch chéo hủy là bản cũ không dùng: không sửa chữ trong đó
+        cancelled_boxes: List[Tuple[float, float, float, float]] = []
+        try:
+            from cad.discard_marks import single_slash_regions
+            for reg in single_slash_regions(doc):
+                if str(reg.get("layout") or "Model").lower() == "model" and reg.get("bbox"):
+                    cancelled_boxes.append(tuple(float(v) for v in reg["bbox"][:4]))
+        except Exception:
+            cancelled_boxes = []
         for t in msp.query("TEXT MTEXT"):
             ins = getattr(t.dxf, "insert", None)
             if not ins or not (act_y0 <= ins.y <= act_y1):
+                continue
+            if any(cb[0] <= ins.x <= cb[2] and cb[1] <= ins.y <= cb[3] for cb in cancelled_boxes):
                 continue
             th = str(t.dxf.handle).upper()
             if th in txt_to_sheet:

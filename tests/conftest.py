@@ -1,5 +1,6 @@
 """Unit tests use isolated storage/config, never the user's live CAD backend."""
 import pytest
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 
 try:  # Mô-đun backend gọi load_dotenv(override=True) khi được nạp -> sẽ ghi đè AI_OFFLINE=1 của test. Khi chạy test thì
     import dotenv  # .env chỉ điền biến còn thiếu, không ghi đè biến test đã đặt.

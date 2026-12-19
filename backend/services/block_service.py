@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 from cad.catalog import load_document, block_text, CAD_LOCK
 from backend.services import catalog_service as storage
 

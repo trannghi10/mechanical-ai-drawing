@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 import numpy as np
 from PIL import Image
 

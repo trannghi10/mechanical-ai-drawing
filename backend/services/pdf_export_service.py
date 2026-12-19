@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 from ezdxf.addons.drawing import Frontend, RenderContext
 from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy, ColorPolicy
 

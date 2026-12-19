@@ -1,5 +1,6 @@
 """Heuristic rectangular sheet discovery, distinct from block definitions."""
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 from functools import lru_cache
 from pathlib import Path
 from ezdxf import bbox

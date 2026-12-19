@@ -11,6 +11,7 @@ Mỗi vấn đề có thể kèm fix_request: lệnh để hệ thống tự s�
 from __future__ import annotations
 
 import json
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -100,7 +101,7 @@ def _dims(path: Path) -> Dict[str, Dict[str, Any]]:
 def _cache_dims(path: Path, folder: Path, tag: str) -> Dict[str, Dict[str, Any]]:
     st = path.stat()
     key = f"{st.st_size}:{int(st.st_mtime)}"
-    cache = folder / f"review-dims-v5-{tag}.json"
+    cache = folder / f"review-dims-v6-{tag}.json"
     if cache.is_file():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))

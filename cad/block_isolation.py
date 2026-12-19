@@ -6,6 +6,7 @@ copied with dangling external dictionaries. Original definitions remain intact.
 from pathlib import Path
 from bisect import bisect_left
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 
 
 def isolate(source,destination,refs,operations=()):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 import logging
 import os
 import re
@@ -297,7 +298,7 @@ def _dimension_index_impl(document_id: str, base_revision_id: Optional[str] = No
         return {"sheets": [], "all_values": []}
     st = src.stat()
     key = f"{st.st_size}:{int(st.st_mtime)}"
-    cache = folder / f"chat-dims-v3-{tag}.json"
+    cache = folder / f"chat-dims-v4-{tag}.json"
     if cache.is_file():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))
@@ -573,7 +574,7 @@ def _drawing_facts_impl(document_id: str, base_revision_id: Optional[str] = None
         return {}
     st = src.stat()
     key = f"{st.st_size}:{int(st.st_mtime)}"
-    cache = folder / f"chat-facts-v2-{tag}.json"
+    cache = folder / f"chat-facts-v3-{tag}.json"
     if cache.is_file():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))

@@ -6,6 +6,7 @@ from pathlib import Path
 import logging
 import tempfile
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 import ezdxf.recover
 
 LOG = logging.getLogger(__name__)

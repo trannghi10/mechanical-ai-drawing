@@ -1,5 +1,6 @@
 from typing import Any, Dict, List, Optional
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 
 
 def extract_entities(container) -> List[Dict[str, Any]]:

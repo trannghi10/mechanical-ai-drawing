@@ -36,6 +36,9 @@ namespace AIDWGEditor.DimensionEngine.Editor
         [JsonPropertyName("text_updates")]
         public List<TextUpdateOperation> TextUpdates { get; set; } = new();
 
+        [JsonPropertyName("skin_offsets")]
+        public List<SkinOffsetOperation> SkinOffsets { get; set; } = new();
+
         [JsonPropertyName("dimension_handles_to_refresh")]
         public List<string> DimensionHandlesToRefresh { get; set; } = new();
 
@@ -153,6 +156,30 @@ namespace AIDWGEditor.DimensionEngine.Editor
 
         [JsonPropertyName("dim_handle")]
         public string? DimHandle { get; set; }
+    }
+
+    /// <summary>Nét đôi thể hiện độ dày tấm: đặt nét "handle" cách nét "ref_handle" đúng "distance".</summary>
+    public class SkinOffsetOperation
+    {
+        [JsonPropertyName("handle")]
+        public string Handle { get; set; } = string.Empty;
+
+        [JsonPropertyName("ref_handle")]
+        public string RefHandle { get; set; } = string.Empty;
+
+        [JsonPropertyName("distance")]
+        public double Distance { get; set; }
+
+        /// <summary>"ref" (mặc định): đặt nét lên đường cách nét ref đúng distance. "self": nét là một đoạn của nét đôi mà
+        /// phía kia vẽ liền — tự offset chính nó sao cho cách nét ref đúng distance.</summary>
+        [JsonPropertyName("mode")]
+        public string Mode { get; set; } = "ref";
+
+        [JsonPropertyName("neighbor_handles")]
+        public List<string> NeighborHandles { get; set; } = new();
+
+        [JsonPropertyName("dim_handles")]
+        public List<string> DimHandles { get; set; } = new();
     }
 
     /// <summary>Dời đúng một điểm nút (đầu mút / đỉnh polyline / chân kích thước trùng 'from') tới 'to' — vd đầu cạnh vát
@@ -463,6 +490,16 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 foreach (var pmOp in request.PointMoves)
                 {
                     ApplyPointMoveOp(db, tr, pmOp, modifiedIds, result.ChangeSummary);
+                }
+
+                // 0.75. Độ dày tấm thể hiện bằng nét đôi: đặt lại nét trong/ngoài cách đúng độ dày mới
+                foreach (var skOp in request.SkinOffsets)
+                {
+                    try { ApplySkinOffsetOp(db, tr, skOp, modifiedIds, result.ChangeSummary); }
+                    catch (System.Exception skEx)
+                    {
+                        result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua nét đôi {skOp.Handle}: {skEx.Message}]";
+                    }
                 }
 
                 // 0.8. Co giãn hình học bên trong BlockTableRecord (3D Isometric block & template chi tiết lồng trong nesting)
@@ -1727,6 +1764,259 @@ namespace AIDWGEditor.DimensionEngine.Editor
             };
             msp.AppendEntity(text);
             tr.AddNewlyCreatedDBObject(text, true);
+        }
+
+        private void ApplySkinOffsetOp(
+            Database db,
+            Transaction tr,
+            SkinOffsetOperation op,
+            HashSet<ObjectId> modifiedIds,
+            List<ChangeSummaryEntry> summary)
+        {
+            if (op.Distance <= 1e-6) return;
+            if (!TryGetObjectId(db, op.Handle, out ObjectId mvId) || !TryGetObjectId(db, op.RefHandle, out ObjectId refId)) return;
+            if (tr.GetObject(mvId, OpenMode.ForWrite) is not Curve mv || mv.IsErased) return;
+            if (tr.GetObject(refId, OpenMode.ForRead) is not Curve rf || rf.IsErased) return;
+
+            Point3d MidOf(Curve c)
+            {
+                try { return c.GetPointAtDist(c.GetDistanceAtParameter(c.EndParam) * 0.5); }
+                catch { return c.GetPointAtParameter((c.StartParam + c.EndParam) * 0.5); }
+            }
+            Point3d mvMid = MidOf(mv);
+
+            Curve? best = null;
+            double bestD = double.MaxValue;
+            if (string.Equals(op.Mode, "self", StringComparison.OrdinalIgnoreCase))
+            {
+                // Đoạn rời của nét đôi: offset chính nó để cách nét ref đúng độ dày mới
+                double cur = rf.GetClosestPointTo(mvMid, false).DistanceTo(mvMid);
+                double delta = op.Distance - cur;
+                if (Math.Abs(delta) < 1e-4) return;
+                foreach (double sgn in new[] { 1.0, -1.0 })
+                {
+                    DBObjectCollection? offs = null;
+                    try { offs = mv.GetOffsetCurves(sgn * Math.Abs(delta)); } catch { offs = null; }
+                    if (offs == null) continue;
+                    foreach (DBObject o in offs)
+                    {
+                        if (o is not Curve oc) { o.Dispose(); continue; }
+                        double err;
+                        try
+                        {
+                            Point3d m2 = MidOf(oc);
+                            err = Math.Abs(rf.GetClosestPointTo(m2, false).DistanceTo(m2) - op.Distance);
+                        }
+                        catch { err = double.MaxValue; }
+                        if (err < bestD) { best?.Dispose(); best = oc; bestD = err; }
+                        else oc.Dispose();
+                    }
+                }
+                if (best == null || bestD > Math.Max(0.3, op.Distance * 0.25)) { best?.Dispose(); return; }
+                bestD = 0.0;
+            }
+            // Đường cách nét giữ nguyên đúng độ dày mới, về phía nét đang dời
+            else foreach (double sgn in new[] { 1.0, -1.0 })
+            {
+                DBObjectCollection? offs = null;
+                try { offs = rf.GetOffsetCurves(sgn * op.Distance); } catch { offs = null; }
+                if (offs == null) continue;
+                foreach (DBObject o in offs)
+                {
+                    if (o is not Curve oc) { o.Dispose(); continue; }
+                    double d;
+                    try { d = oc.GetClosestPointTo(mvMid, false).DistanceTo(mvMid); } catch { d = double.MaxValue; }
+                    if (d < bestD) { best?.Dispose(); best = oc; bestD = d; }
+                    else oc.Dispose();
+                }
+            }
+            if (best == null || bestD > op.Distance * 2.5 + 1.0)
+            {
+                // AutoCAD không offset được (spline tự cắt, bậc cao...): dựng nét cách đều bằng cách rải điểm theo pháp tuyến
+                best?.Dispose();
+                best = null;
+                try
+                {
+                    Point3d cRef = rf.GetClosestPointTo(mvMid, false);
+                    double pRef = rf.GetParameterAtPoint(cRef);
+                    Vector3d t0 = rf.GetFirstDerivative(pRef);
+                    if (t0.Length < 1e-9) return;
+                    Vector3d n0 = new Vector3d(-t0.Y, t0.X, 0).GetNormal();
+                    double side = (mvMid - cRef).DotProduct(n0) >= 0 ? 1.0 : -1.0;
+                    var fit = new Point3dCollection();
+                    const int N = 64;
+                    for (int i = 0; i <= N; i++)
+                    {
+                        double prm = rf.StartParam + (rf.EndParam - rf.StartParam) * i / N;
+                        Vector3d tg = rf.GetFirstDerivative(prm);
+                        if (tg.Length < 1e-9) continue;
+                        Vector3d nn = new Vector3d(-tg.Y, tg.X, 0).GetNormal();
+                        fit.Add(rf.GetPointAtParameter(prm) + nn * side * op.Distance);
+                    }
+                    if (fit.Count < 3) return;
+                    best = new Spline(fit, 4, 0.0);
+                }
+                catch { return; }
+            }
+
+            using var oldClone = (Curve)mv.Clone();
+            bool closed = mv.Closed || mv is Circle;
+            Point3d oS = closed ? Point3d.Origin : mv.StartPoint, oE = closed ? Point3d.Origin : mv.EndPoint;
+            Point3d nS = Point3d.Origin, nE = Point3d.Origin;
+            if (!closed)
+            {
+                Point3d bS = best.StartPoint, bE = best.EndPoint;
+                bool swap = oS.DistanceTo(bE) + oE.DistanceTo(bS) < oS.DistanceTo(bS) + oE.DistanceTo(bE);
+                nS = swap ? bE : bS;
+                nE = swap ? bS : bE;
+            }
+
+            ObjectId resultId = mvId;
+            if (mv is Line ln && best is Line bl)
+            {
+                ln.StartPoint = nS; ln.EndPoint = nE;
+                best.Dispose();
+            }
+            else if (mv is Arc ar && best is Arc ba)
+            {
+                ar.Center = ba.Center; ar.Radius = ba.Radius; ar.StartAngle = ba.StartAngle; ar.EndAngle = ba.EndAngle;
+                best.Dispose();
+            }
+            else if (mv is Circle ci && best is Circle bc)
+            {
+                ci.Center = bc.Center; ci.Radius = bc.Radius;
+                best.Dispose();
+            }
+            else if (mv is Ellipse el && rf is Ellipse re && el.Center.DistanceTo(re.Center) < Math.Max(0.5, op.Distance))
+            {
+                // Elip đồng tâm: offset thật của elip là spline -> giữ elip, đổi hai bán trục đúng +-độ dày
+                best.Dispose();
+                double rMaj = re.MajorAxis.Length, rMin = re.MinorAxis.Length;
+                double sgn = el.MajorAxis.Length < rMaj ? -1.0 : 1.0;
+                double nMaj = rMaj + sgn * op.Distance, nMin = rMin + sgn * op.Distance;
+                if (nMaj <= 1e-6 || nMin <= 1e-6) return;
+                double sp = el.StartParam, ep = el.EndParam;
+                el.Set(re.Center, re.Normal, re.MajorAxis.GetNormal() * nMaj, Math.Min(1.0, nMin / nMaj), sp, ep);
+                if (!closed) { nS = el.StartPoint; nE = el.EndPoint; }
+            }
+            else
+            {
+                // Khác loại (spline, đa tuyến...): thay bằng nét offset, giữ lớp/màu/kiểu nét
+                best.SetPropertiesFrom(mv);
+                var owner = (BlockTableRecord)tr.GetObject(mv.OwnerId, OpenMode.ForWrite);
+                resultId = owner.AppendEntity(best);
+                tr.AddNewlyCreatedDBObject(best, true);
+                mv.Erase();
+            }
+            modifiedIds.Add(resultId);
+            var newCurve = (Curve)tr.GetObject(resultId, OpenMode.ForRead);
+
+            // Nét nắp hai đầu đi theo đầu mút mới; vạch nối giữa hai nét đôi chạm nét mới
+            {
+                foreach (string nh in op.NeighborHandles ?? new List<string>())
+                {
+                    if (!TryGetObjectId(db, nh, out ObjectId nId)) continue;
+                    if (tr.GetObject(nId, OpenMode.ForWrite) is not Entity ne || ne.IsErased) continue;
+                    bool ch = false;
+                    Point3d Map(Point3d p, out bool hit)
+                    {
+                        hit = true;
+                        if (!closed && p.DistanceTo(oS) <= 0.06) return nS;
+                        if (!closed && p.DistanceTo(oE) <= 0.06) return nE;
+                        // Vạch nối hai nét đôi chạm GIỮA nét cũ -> chạm nét mới (điểm gần nhất)
+                        try
+                        {
+                            if (oldClone.GetClosestPointTo(p, false).DistanceTo(p) <= 0.06)
+                                return newCurve.GetClosestPointTo(p, false);
+                        }
+                        catch { }
+                        hit = false;
+                        return p;
+                    }
+                    switch (ne)
+                    {
+                        case Line nl:
+                            { var p = Map(nl.StartPoint, out bool h1); if (h1) { nl.StartPoint = p; ch = true; } }
+                            { var p = Map(nl.EndPoint, out bool h2); if (h2) { nl.EndPoint = p; ch = true; } }
+                            break;
+                        case Polyline npl:
+                            for (int i = 0; i < npl.NumberOfVertices; i++)
+                            {
+                                var p = Map(npl.GetPoint3dAt(i), out bool h3);
+                                if (h3) { npl.SetPointAt(i, new Point2d(p.X, p.Y)); ch = true; }
+                            }
+                            break;
+                    }
+                    if (ch) { ne.RecordGraphicsModified(true); modifiedIds.Add(nId); }
+                }
+            }
+
+            // Chân kích thước nằm trên nét cũ -> điểm gần nhất trên nét mới
+            foreach (string dh in op.DimHandles ?? new List<string>())
+            {
+                if (!TryGetObjectId(db, dh, out ObjectId dId)) continue;
+                if (tr.GetObject(dId, OpenMode.ForWrite) is not Dimension dm || dm.IsErased) continue;
+                bool OnOld(Point3d p)
+                {
+                    try { return oldClone.GetClosestPointTo(p, false).DistanceTo(p) <= 0.2; } catch { return false; }
+                }
+                // Kích thước đo độ dày (một chân trên nét giữ, một chân trên nét dời): chân dời đặt VUÔNG GÓC từ chân kia
+                // xuống nét mới -> số đo đúng bằng độ dày mới (vẽ xiên sẽ ra 2.6 thay vì 3).
+                Point3d? other = null;
+                if (dm is AlignedDimension adO)
+                    other = OnOld(adO.XLine1Point) && !OnOld(adO.XLine2Point) ? adO.XLine2Point
+                          : OnOld(adO.XLine2Point) && !OnOld(adO.XLine1Point) ? adO.XLine1Point : (Point3d?)null;
+                Point3d Snap(Point3d p, out bool hit)
+                {
+                    hit = false;
+                    if (!OnOld(p)) return p;
+                    hit = true;
+                    try
+                    {
+                        if (other.HasValue)
+                        {
+                            Point3d perp = newCurve.GetClosestPointTo(other.Value, false);
+                            if (perp.DistanceTo(p) <= op.Distance * 4.0 + 2.0) return perp;
+                        }
+                        return newCurve.GetClosestPointTo(p, false);
+                    }
+                    catch { hit = false; return p; }
+                }
+                bool dch = false;
+                switch (dm)
+                {
+                    case AlignedDimension ad:
+                        { var p = Snap(ad.XLine1Point, out bool h1); if (h1) { ad.XLine1Point = p; dch = true; } }
+                        { var p = Snap(ad.XLine2Point, out bool h2); if (h2) { ad.XLine2Point = p; dch = true; } }
+                        break;
+                    case RotatedDimension rd:
+                        { var p = Snap(rd.XLine1Point, out bool h1); if (h1) { rd.XLine1Point = p; dch = true; } }
+                        { var p = Snap(rd.XLine2Point, out bool h2); if (h2) { rd.XLine2Point = p; dch = true; } }
+                        break;
+                    case RadialDimension rad:
+                        { var p = Snap(rad.ChordPoint, out bool h1); if (h1) { rad.ChordPoint = p; dch = true; } }
+                        break;
+                    case DiametricDimension dia:
+                        { var p = Snap(dia.ChordPoint, out bool h1); if (h1) { dia.ChordPoint = p; dch = true; } }
+                        { var p = Snap(dia.FarChordPoint, out bool h2); if (h2) { dia.FarChordPoint = p; dch = true; } }
+                        break;
+                }
+                if (dch)
+                {
+                    dm.RecordGraphicsModified(true);
+                    dm.RecomputeDimensionBlock(true);
+                    modifiedIds.Add(dId);
+                }
+            }
+
+            summary.Add(new ChangeSummaryEntry
+            {
+                EntityHandle = op.Handle,
+                EntityType = mv.GetType().Name,
+                ChangeType = "Sheet Thickness",
+                BeforeValue = $"ref {op.RefHandle}",
+                AfterValue = $"cách {op.Distance:F2}"
+            });
         }
 
         private void ApplyPointMoveOp(

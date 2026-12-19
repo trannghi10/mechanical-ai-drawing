@@ -4,6 +4,7 @@ from functools import lru_cache
 from threading import RLock
 from pathlib import Path
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 from ezdxf.addons.drawing import Frontend, RenderContext, svg, layout
 from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy, HatchPolicy
 import cad.renderer_patch

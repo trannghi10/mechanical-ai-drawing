@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Any
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 
 logger = logging.getLogger(__name__)
 

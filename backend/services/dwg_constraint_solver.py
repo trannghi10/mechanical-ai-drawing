@@ -950,10 +950,32 @@ def derive_coupled_dimension_rules(
             has_vertical_struct = any(k in rec.get("name_norm", "") for k in ("chan", "tru", "leg", "tam", "khung", "frame")) or len(rec.get("curves", [])) == 0
             if not has_vertical_struct:
                 continue
+            # Chiều cao CON thật sự: nằm trong nhịp của kích thước chiều cao tổng trên CÙNG tờ và chung mép trên/dưới với
+            # nó. Kích thước đứng cùng cỡ ở hình chiếu khác (bề rộng hộp 27/32 khi đổi cao 52) không phải chiều cao con.
+            total_spans = []
+            for dt in rec.get("dims", []):
+                if dt.get("is_circular") or dt.get("orientation") != "Vertical" or abs(float(dt["measurement"]) - h_old) > 0.8:
+                    continue
+                try:
+                    total_spans.append((min(dt["p1"][1], dt["p2"][1]), max(dt["p1"][1], dt["p2"][1])))
+                except Exception:
+                    continue
+            if not total_spans:
+                continue
+
+            def _nested_sub(d: Dict[str, Any]) -> bool:
+                try:
+                    s0, s1 = min(d["p1"][1], d["p2"][1]), max(d["p1"][1], d["p2"][1])
+                except Exception:
+                    return False
+                return any(t0 - 0.5 <= s0 and s1 <= t1 + 0.5 and (abs(s0 - t0) <= 0.5 or abs(s1 - t1) <= 0.5)
+                           for t0, t1 in total_spans)
+
             cand_hs = [
                 d["measurement"]
                 for d in rec.get("dims", [])
-                if not d.get("is_circular") and d.get("orientation") == "Vertical" and (max(15.0, h_old - 30.0) <= d["measurement"] < h_old - 0.5)
+                if not d.get("is_circular") and d.get("orientation") == "Vertical"
+                and (max(15.0, h_old - 30.0) <= d["measurement"] < h_old - 0.5) and _nested_sub(d)
             ]
             for ch in cand_hs:
                 r_ch = round(ch, 2)
@@ -1663,7 +1685,23 @@ def compute_safe_spec_token_replacements(
             any(k in low_norm for k in ("x", "mm"))
             and any(pk in low_norm for pk in ("la ", "vong ", "khung ", "chan ", "giang ", "cum "))
         ):
-            return s
+            # Khổ tấm phôi chuẩn giữ nguyên, nhưng ĐỘ DÀY tấm đứng đầu quy cách ("tấm 2x1500x3000") phải theo độ dày mới
+            out_stock = s
+            for r in rules:
+                try:
+                    o_v, n_v = float(r["old"]), float(r["new"])
+                except Exception:
+                    continue
+                if not (0 < o_v < 10.0) or abs(n_v - o_v) < 1e-6:
+                    continue
+                if str(r.get("role") or "") in ("diameter", "hole", "radius", "pitch"):
+                    continue
+                out_stock = re.sub(
+                    rf"(?<![0-9.]){re.escape(fmt_num(o_v))}(?=\s*[x×*]\s*(?:1000|1200|1220|1250|1500|2000|2400|2440|2500|3000|6000)\s*[x×*]\s*\d{{4}}(?!\d))",
+                    fmt_num(n_v),
+                    out_stock,
+                )
+            return out_stock
 
     # In part-scoped mode, skip lines describing an unrelated part when a named part filter is active
     if require_part_scope and changed_part_keywords:
@@ -1733,6 +1771,20 @@ def compute_safe_spec_token_replacements(
                 tail = out_s[end_i: end_i + 6]
                 if tail and tail[0].isalpha() and not re.match(r"^(?:mm\b|cm\b|[x×*](?:\d|\s|[dDrRøØ]\d))", tail, re.I):
                     return m.group(0)
+                # Số nhỏ (< 10) trong câu chữ thường là số đếm / số bước / tỉ lệ / công thức ("2 chi tiết", "BƯỚC 2",
+                # "tỉ lệ 1:2", "CO^2", "YCKT 2"): chỉ thay khi số đó rõ ràng là KÍCH THƯỚC — có đơn vị mm/ly, nằm trong quy
+                # cách nhân (2x24x60, 50x2), hoặc đứng sau chữ "dày"/"t=".
+                if abs(float(r["old"])) < 10.0:
+                    tail_l = out_s[end_i: end_i + 8]
+                    head_l = norm_vn(out_s[max(0, start_i - 12): start_i])
+                    is_dim_ctx = bool(
+                        re.match(r"^\s*(?:mm|cm|ly|li)\b", tail_l, re.I)
+                        or re.match(r"^\s*[x×*]\s*[\dDdRrØø%]", tail_l)
+                        or re.search(r"\d\s*[x×*]\s*$", out_s[max(0, start_i - 8): start_i])
+                        or re.search(r"(?:day|t\s*=|thk|δ|ø|%%c|phi|\br)\s*$", head_l)
+                    )
+                    if not is_dim_ctx or ch_before in ":^/":
+                        return m.group(0)
                 return nt
             out_s = pat.sub(_sub_linear, out_s)
     return out_s

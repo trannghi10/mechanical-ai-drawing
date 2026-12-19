@@ -6,6 +6,7 @@ import hashlib
 import math
 from pathlib import Path
 import ezdxf
+import cad.ezdxf_fixes  # noqa: F401  (ezdxf đo sai kích thước xiên)
 from pydantic import BaseModel, ConfigDict
 from typing import Literal
 from cad.safe_loader import safe_readfile
