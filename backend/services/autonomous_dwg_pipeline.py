@@ -5832,15 +5832,27 @@ def _propagate_edits_across_all_dwg_sheets(
     except Exception as sk_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Sheet-thickness skin planning skipped: %s", sk_err)
     try:
+        from cad.discard_marks import single_slash_regions
+        canc_boxes = [tuple(float(v) for v in r["bbox"][:4]) for r in single_slash_regions(doc)
+                      if str(r.get("layout") or "Model").lower() == "model" and r.get("bbox")]
+    except Exception:
+        canc_boxes = []
+    thick_change = dict(edit_batch.get("_thickness_change") or {})
+    try:
+        _plan_thickness_fit_dims(doc, msp, edit_batch, sheet_list, dxf_dims, _build_sheet_record, _resolve_dim_view_id,
+                                 canc_boxes)
+    except Exception as fit_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Thickness fit-dimension planning skipped: %s", fit_err)
+    finally:
+        edit_batch.pop("_thickness_change", None)
+    try:
+        _plan_skin_clearance_moves(doc, msp, edit_batch, thick_change)
+    except Exception as clr_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Skin clearance planning skipped: %s", clr_err)
+    try:
         # Cùng chi tiết vẽ lại ở chỗ KHÔNG ghi số (tờ lắp ráp, trong block, xoay/lật/khác tỉ lệ): nhận theo hình dạng và
         # đổi y hệt hình vừa sửa.
         from backend.services.part_replica_planner import plan_part_replicas
-        try:
-            from cad.discard_marks import single_slash_regions
-            canc_boxes = [tuple(float(v) for v in r["bbox"][:4]) for r in single_slash_regions(doc)
-                          if str(r.get("layout") or "Model").lower() == "model" and r.get("bbox")]
-        except Exception:
-            canc_boxes = []
         plan_part_replicas(doc, msp, edit_batch, canc_boxes, sheet_list)
     except Exception as rep_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Same-part replica planning skipped: %s", rep_err)
@@ -7925,6 +7937,548 @@ def _drop_angle_dims_without_angle_intent(doc: Any, edit_batch: Dict[str, Any], 
         logger.info("Dropped angle dimensions from a non-angle request: %s", dropped)
 
 
+_PART_CODE_RX = re.compile(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?")
+
+
+def _plan_thickness_fit_dims(doc: Any, msp: Any, edit_batch: Dict[str, Any], sheet_list: Optional[List[Dict[str, Any]]],
+                             dxf_dims: List[Dict[str, Any]], build_record: Any, resolve_view: Any,
+                             cancelled: Optional[List[Tuple[float, float, float, float]]] = None) -> None:
+    """Chi tiết KHÁC lọt khít trong lòng tấm vừa đổi độ dày (vd tấm mặt đế / khung xương 911x606 nằm trong nón 915x610 dày 2)
+    được thiết kế theo lòng trong = bao ngoài − 2 × độ dày. Độ dày 2 -> 3 mà các chi tiết đó giữ 911x606 thì thành nón
+    mới cắt xuyên qua chúng. Tìm kích thước bao ngoài (hai chân nằm trên mặt ngoài của nét đôi vừa dời), suy ra lòng trong
+    cũ / mới, và đổi mọi kích thước ở tờ chi tiết khác mang đúng số lòng trong cũ (chi tiết có >= 2 số khớp, hoặc tờ có
+    nhắc mã chi tiết vừa đổi độ dày)."""
+    tc = edit_batch.pop("_thickness_change", None)
+    if not tc or not sheet_list:
+        return
+    t0, t1 = float(tc.get("old") or 0.0), float(tc.get("new") or 0.0)
+    skin_sids = set(tc.get("sheets") or [])
+    ops = edit_batch.get("skin_offsets") or []
+    if t0 <= 0 or t1 <= 0 or abs(t1 - t0) < 0.05 or not skin_sids or not ops:
+        return
+    sheets = [s for s in sheet_list if isinstance(s, dict) and s.get("bbox") and len(s["bbox"]) >= 4]
+
+    def _sheet_of(x: float, y: float) -> Optional[Dict[str, Any]]:
+        best = None
+        for s in sheets:
+            b = s["bbox"]
+            if b[0] <= x <= b[2] and b[1] <= y <= b[3]:
+                area = (b[2] - b[0]) * (b[3] - b[1])
+                if best is None or area < best[0]:
+                    best = (area, s)
+        return best[1] if best else None
+
+    # Mặt ngoài (nét giữ nguyên) của các nét đôi vừa dời, trong không gian model
+    ref_polys: List[List[Tuple[float, float]]] = []
+    for o in ops:
+        e_r = doc.entitydb.get(str(o.get("ref_handle") or ""))
+        if e_r is None or e_r.dxf.owner != msp.layout_key:
+            continue
+        try:
+            pts = _curve_samples(e_r, max(0.5, t0))
+        except Exception:
+            pts = []
+        if len(pts) >= 2:
+            ref_polys.append(pts)
+    if not ref_polys:
+        return
+
+    def _on_outer(p: Tuple[float, float]) -> bool:
+        return any(_dist_to_polyline(p, poly) <= 0.15 for poly in ref_polys)
+
+    def _val(d: Dict[str, Any]) -> Optional[float]:
+        try:
+            sv = _shown_measurement(doc, d["ent"])
+        except Exception:
+            sv = None
+        v = sv if sv is not None else d.get("measurement")
+        return float(v) if v is not None else None
+
+    fits: Dict[float, float] = {}
+    fit_src: Dict[float, Set[str]] = {}  # lòng trong cũ -> các tờ nguồn (tờ có kích thước bao ngoài tương ứng)
+    for d in dxf_dims:
+        if d.get("is_circular") or d.get("orientation") not in ("Horizontal", "Vertical", "Aligned"):
+            continue
+        sh = _sheet_of(float(d["anchor"][0]), float(d["anchor"][1])) if d.get("anchor") else None
+        if not sh or str(sh.get("id")) not in skin_sids:
+            continue
+        p1, p2 = tuple(d["p1"][:2]), tuple(d["p2"][:2])
+        v = _val(d)
+        if v is None or v < 10.0 * t0 or not (_on_outer(p1) and _on_outer(p2)):
+            continue
+        key = round(v - 2.0 * t0, 3)
+        fits[key] = round(v - 2.0 * t1, 4)
+        fit_src.setdefault(key, set()).add(str(sh.get("id")))
+    if not fits:
+        return
+    sheet_by_id = {str(s.get("id")): s for s in sheets}
+
+    n_sheets = max(1, len(sheets))
+    code_count: Dict[str, int] = {}
+    for s in sheets:
+        for c in set(_PART_CODE_RX.findall(" ".join([str(s.get("name") or "")] + [str(x or "") for x in s.get("source_codes") or []]))):
+            code_count[c] = code_count.get(c, 0) + 1
+    skin_codes: Set[str] = set()
+    for s in sheets:
+        if str(s.get("id")) in skin_sids:
+            for c in _PART_CODE_RX.findall(" ".join([str(s.get("name") or "")] + [str(x or "") for x in s.get("source_codes") or []])):
+                if code_count.get(c, 0) <= max(3, 0.3 * n_sheets):
+                    skin_codes.add(c)
+
+    def _cancelled(b: Any) -> bool:
+        area = max((b[2] - b[0]) * (b[3] - b[1]), 1e-6)
+        for c in cancelled or []:
+            ix = max(0.0, min(b[2], c[2]) - max(b[0], c[0]))
+            iy = max(0.0, min(b[3], c[3]) - max(b[1], c[1]))
+            if ix * iy / area >= 0.70:
+                return True
+        return False
+
+    handled = {str(u.get("target_dim_handle") or "").upper() for u in edit_batch.get("universal_dimension_edits") or []}
+    by_sheet: Dict[str, Tuple[Dict[str, Any], List[Tuple[Dict[str, Any], float, float]]]] = {}
+    for d in dxf_dims:
+        h = str(d.get("handle") or "").upper()
+        if h in handled or d.get("orientation") not in ("Horizontal", "Vertical", "Aligned") or not d.get("anchor"):
+            continue
+        ent = d.get("ent")
+        if ent is None or (int(ent.dxf.get("dimtype", 0)) & 7) not in (0, 1):
+            continue
+        sh = _sheet_of(float(d["anchor"][0]), float(d["anchor"][1]))
+        if not sh or str(sh.get("id")) in skin_sids or str(sh.get("kind") or "sheet") != "sheet" or _cancelled(sh["bbox"]):
+            continue
+        v = _val(d)
+        if v is None:
+            continue
+        for key, new_v in fits.items():
+            if abs(v - key) <= 0.05:
+                by_sheet.setdefault(str(sh.get("id")), (sh, []))[1].append((d, key, new_v))
+                break
+    accepted: List[Tuple[Dict[str, Any], List[Tuple[Dict[str, Any], float, float]]]] = []
+
+    def _codes_of(s: Dict[str, Any]) -> Set[str]:
+        return {c for c in _PART_CODE_RX.findall(" ".join([str(s.get("name") or "")] + [str(x or "") for x in s.get("source_codes") or []]))
+                if c in skin_codes}
+
+    for sid, (sh, hits) in by_sheet.items():
+        refs = " ".join([str(sh.get("name") or "")] + [str(x or "") for x in (sh.get("source_codes") or [])]
+                        + [str(x or "") for x in (sh.get("texts") or [])])
+        # Bằng chứng lắp khít theo TỪNG tờ nguồn: tờ nguồn cho >= 2 số lòng trong khớp (vd 911 và 606 cùng từ nón 915x610),
+        # hoặc tờ đích có nhắc mã chi tiết của tờ nguồn. Số trùng lẻ từ tờ nguồn khác (53 = 57 - 2x2 của chi tiết khác) bỏ.
+        keys_here = {k for _, k, _ in hits}
+        valid_src = set()
+        for src in set().union(*(fit_src.get(k, set()) for k in keys_here)):
+            n_k = sum(1 for k in keys_here if src in fit_src.get(k, set()))
+            if n_k >= 2 or any(c in refs for c in _codes_of(sheet_by_id.get(src) or {})):
+                valid_src.add(src)
+        hits = [x for x in hits if fit_src.get(x[1], set()) & valid_src]
+        if not hits:
+            continue  # một số trùng đơn lẻ ở chi tiết không liên quan: không đủ bằng chứng lắp khít
+        accepted.append((sh, hits))
+    if not accepted:
+        return
+    key_new: Dict[float, float] = {k: nv for _, hits in accepted for _, k, nv in hits}
+    _apply_fit_geometry(doc, msp, edit_batch, accepted, key_new)
+    logger.info("Thickness fit: chi tiết lọt lòng tấm đổi theo độ dày %s -> %s: %s", t0, t1,
+                [(str(sh.get("name") or "")[:40], sorted({(k, nv) for _, k, nv in hits})) for sh, hits in accepted])
+
+
+def _apply_fit_geometry(doc: Any, msp: Any, edit_batch: Dict[str, Any],
+                        accepted: List[Tuple[Dict[str, Any], List[Tuple[Dict[str, Any], float, float]]]],
+                        key_new: Dict[float, float]) -> None:
+    """Đổi đúng NÉT mang kích thước lắp khít (không kéo cả hình chiếu): elip bao (kể cả elip trong block dùng chung ở nhiều
+    tờ) đổi trục; đường bao thẳng (polyline/line dài đúng số lắp khít) co hai đầu; chân kích thước trên các mép đó dời theo
+    (911 -> 909, khoảng mép tới lỗ 53 -> 52, lỗ giữ nguyên); chữ quy cách có >= 2 số lắp khít (8x606x911) đổi số."""
+    from ezdxf.math import Matrix44, Vec3
+
+    dims_msp = [d for d in msp.query("DIMENSION") if (int(d.dxf.get("dimtype", 0)) & 7) in (0, 1)]
+    feet_idx: List[Tuple[str, Tuple[float, float]]] = []
+    for d in dims_msp:
+        for att in ("defpoint2", "defpoint3"):
+            v = d.dxf.get(att)
+            if v is not None:
+                feet_idx.append((str(d.dxf.handle).upper(), (float(v.x), float(v.y))))
+
+    moves: Dict[Tuple[float, float], Dict[str, Any]] = {}
+
+    def _move(p: Tuple[float, float], dx: float, dy: float, handles: Set[str]) -> None:
+        key = (round(p[0], 4), round(p[1], 4))
+        mv = moves.setdefault(key, {"from": [key[0], key[1]], "to": [round(p[0] + dx, 4), round(p[1] + dy, 4)],
+                                    "tolerance": 0.02, "target_handles": set()})
+        mv["target_handles"].update(handles)
+        for dh, fp in feet_idx:
+            if abs(fp[0] - p[0]) <= 0.02 and abs(fp[1] - p[1]) <= 0.02:
+                mv["target_handles"].add(dh)
+
+    # --- Elip (model space + trong block chèn tỉ lệ 1, xoay bội 90°)
+    inst: List[Tuple[Any, Matrix44]] = [(e, Matrix44()) for e in msp.query("ELLIPSE")]
+    for ins in msp.query("INSERT"):
+        if abs(abs(float(ins.dxf.get("xscale", 1.0))) - 1.0) > 1e-6 or abs(abs(float(ins.dxf.get("yscale", 1.0))) - 1.0) > 1e-6:
+            continue
+        blk = doc.blocks.get(str(ins.dxf.name))
+        if blk is None or str(ins.dxf.name).startswith("*"):
+            continue
+        ells = list(blk.query("ELLIPSE"))
+        if ells:
+            m44 = ins.matrix44()
+            inst.extend((e, m44) for e in ells)
+
+    def _geo(e: Any, m44: Matrix44) -> Optional[Tuple[Vec3, Vec3, Vec3, float, float]]:
+        try:
+            if abs((float(e.dxf.end_param) - float(e.dxf.start_param)) % (2 * math.pi)) > 1e-6 and \
+                    abs(abs(float(e.dxf.end_param) - float(e.dxf.start_param)) - 2 * math.pi) > 1e-6:
+                return None  # cung elip: bỏ
+        except Exception:
+            pass
+        c = m44.transform(Vec3(e.dxf.center))
+        mj = m44.transform_direction(Vec3(e.dxf.major_axis))
+        a = mj.magnitude
+        if a < 1e-9:
+            return None
+        u = mj / a
+        if not (abs(abs(u.x) - 1.0) < 1e-6 or abs(abs(u.y) - 1.0) < 1e-6):
+            return None  # trục nghiêng: không xử lý
+        w = Vec3(-u.y, u.x, 0)
+        return c, u, w, a, a * float(e.dxf.ratio)
+
+    ell_new: Dict[str, Dict[str, float]] = {}
+    matched_dims: Set[str] = set()
+    for sh, hits in accepted:
+        for d, key, new_v in hits:
+            p1, p2 = d["p1"], d["p2"]
+            if d.get("orientation") == "Horizontal":
+                ax = 0
+            elif d.get("orientation") == "Vertical":
+                ax = 1
+            elif abs(float(p1[1]) - float(p2[1])) <= 0.05:
+                ax = 0
+            elif abs(float(p1[0]) - float(p2[0])) <= 0.05:
+                ax = 1
+            else:
+                continue
+            lo, hi = sorted((float(p1[ax]), float(p2[ax])))
+            for e, m44 in inst:
+                g = _geo(e, m44)
+                if g is None:
+                    continue
+                c, u, w, a, b = g
+                along_major = abs(u[ax]) > 0.5
+                half = a if along_major else b
+                if abs(c[ax] - half - lo) <= 0.05 and abs(c[ax] + half - hi) <= 0.05:
+                    h = str(e.dxf.handle).upper()
+                    cur = ell_new.setdefault(h, {"major": 2 * a, "minor": 2 * b})
+                    cur["major" if along_major else "minor"] = float(new_v)
+                    matched_dims.add(str(d["handle"]).upper())
+                    break
+    ell_ops = []
+    for h, nv in ell_new.items():
+        ell_ops.append({"handle": h, "major": round(nv["major"], 4), "minor": round(nv["minor"], 4)})
+        for e, m44 in inst:
+            if str(e.dxf.handle).upper() != h:
+                continue
+            g = _geo(e, m44)
+            if g is None:
+                continue
+            c, u, w, a, b = g
+            na, nb = nv["major"] / 2.0, nv["minor"] / 2.0
+            for vec, old_l, new_l in ((u, a, na), (u, -a, -na), (w, b, nb), (w, -b, -nb)):
+                p = (c.x + vec.x * old_l, c.y + vec.y * old_l)
+                _move(p, vec.x * (new_l - old_l), vec.y * (new_l - old_l), set())
+    if ell_ops:
+        edit_batch["ellipse_resizes"] = list(edit_batch.get("ellipse_resizes") or []) + ell_ops
+
+    # --- Đường bao thẳng dài đúng số lắp khít trên các tờ của chi tiết lắp khít
+    busy: Set[str] = set()
+    for o in edit_batch.get("skin_offsets") or []:
+        busy.update({str(o.get("handle") or "").upper(), str(o.get("ref_handle") or "").upper()})
+    for ue in edit_batch.get("universal_dimension_edits") or []:
+        busy.update(str(x).upper() for x in ue.get("scope_entity_handles") or [])
+    lin = []
+    for e in msp.query("LINE LWPOLYLINE"):
+        if str(e.dxf.handle).upper() in busy:
+            continue
+        try:
+            pts = ([(float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y))]
+                   if e.dxftype() == "LINE" else [(float(p[0]), float(p[1])) for p in e.get_points("xy")])
+        except Exception:
+            continue
+        if pts:
+            lin.append((str(e.dxf.handle).upper(), pts))
+    for sh, _hits in accepted:
+        sb = [float(v) for v in sh["bbox"][:4]]
+        for h, pts in lin:
+            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+            if min(xs) < sb[0] or max(xs) > sb[2] or min(ys) < sb[1] or max(ys) > sb[3]:
+                continue
+            for ax, vals in ((0, xs), (1, ys)):
+                ext = max(vals) - min(vals)
+                for key, nv in key_new.items():
+                    if abs(ext - key) > 0.05:
+                        continue
+                    sh_l = (key - nv) / 2.0
+                    lo_v, hi_v = min(vals), max(vals)
+                    for p in pts:
+                        if abs(p[ax] - lo_v) <= 0.02 or abs(p[ax] - hi_v) <= 0.02:
+                            s = sh_l if abs(p[ax] - lo_v) <= 0.02 else -sh_l
+                            touching = {h2 for h2, pts2 in lin if any(abs(q[0] - p[0]) <= 0.02 and abs(q[1] - p[1]) <= 0.02 for q in pts2)}
+                            _move(p, s if ax == 0 else 0.0, s if ax == 1 else 0.0, touching | {h})
+                    break
+    if moves:
+        pm = []
+        for mv in moves.values():
+            if mv["target_handles"]:
+                mv["target_handles"] = sorted(mv["target_handles"])
+                pm.append(mv)
+        edit_batch["point_moves"] = list(edit_batch.get("point_moves") or []) + pm
+
+    # --- Chữ quy cách: cụm "AxBxC" chứa >= 2 số lắp khít cũ -> đổi các số đó
+    try:
+        from backend.services.vn_cad_encoding import decode_cad_text, encode_cad_text_for_entity
+    except Exception:
+        return
+    font_map = _style_font_map(doc)
+    tok_rx = re.compile(r"\d+(?:[.,]\d+)?(?:\s*[xX×*]\s*[DdØø]?\d+(?:[.,]\d+)?)+")
+
+    def _swap(txt: str) -> str:
+        def _one(m: "re.Match[str]") -> str:
+            tok = m.group(0)
+            nums = re.findall(r"\d+(?:[.,]\d+)?", tok)
+            hit = [n for n in nums if any(abs(float(n.replace(",", ".")) - k) <= 0.01 for k in key_new)]
+            if len(hit) < 2:
+                return tok
+            def _rep(mm: "re.Match[str]") -> str:
+                v = float(mm.group(0).replace(",", "."))
+                for k, nv in key_new.items():
+                    if abs(v - k) <= 0.01:
+                        return _fmt_num(nv)
+                return mm.group(0)
+            return re.sub(r"\d+(?:[.,]\d+)?", _rep, tok)
+        return tok_rx.sub(_one, txt)
+
+    tus = list(edit_batch.get("text_updates") or [])
+    seen = {(str(t.get("handle") or "").upper(), str(t.get("old_text") or "")) for t in tus}
+
+    def _emit(handle: str, ent: Any, raw: str, plain: str) -> None:
+        st = str(getattr(ent.dxf, "style", "") or "")
+        ff = font_map.get(st.lower(), "")
+        for ln in [x.strip() for x in re.split(r"[\r\n]+", plain) if x.strip()]:
+            dec = decode_cad_text(ln, font_file=ff, style_name=st)
+            new = _swap(dec)
+            if new == dec:
+                continue
+            o_t = encode_cad_text_for_entity(dec, original_raw=raw or ln, font_file=ff, style_name=st)
+            n_t = encode_cad_text_for_entity(new, original_raw=raw or ln, font_file=ff, style_name=st)
+            if (handle, o_t) in seen or o_t == n_t:
+                continue
+            seen.add((handle, o_t))
+            tus.append({"handle": handle, "old_text": o_t, "new_text": n_t})
+
+    for t in msp.query("TEXT MTEXT"):
+        raw = str(getattr(t, "text", None) or getattr(t.dxf, "text", "") or "")
+        plain = (t.plain_text() if hasattr(t, "plain_text") else raw).strip()
+        if plain:
+            _emit(str(t.dxf.handle).upper(), t, raw, plain)
+    for tbl in msp.query("ACAD_TABLE"):
+        gname = getattr(tbl.dxf, "geometry", None)
+        if not gname or gname not in doc.blocks:
+            continue
+        for e in doc.blocks[gname]:
+            if e.dxftype() in ("TEXT", "MTEXT"):
+                raw = str(getattr(e, "text", None) or getattr(e.dxf, "text", "") or "")
+                plain = (e.plain_text() if hasattr(e, "plain_text") else raw).strip()
+                if plain:
+                    _emit(str(tbl.dxf.handle).upper(), e, raw, plain)
+    edit_batch["text_updates"] = tus
+
+
+def _plan_skin_clearance_moves(doc: Any, msp: Any, edit_batch: Dict[str, Any], tc: Optional[Dict[str, Any]]) -> None:
+    """Tấm dày lên về phía TRONG (giữ bao ngoài): chi tiết khác nằm sát mặt trong (tấm đế, khung, miếng lót trong lòng nón ở
+    bản vẽ lắp) bị mặt trong mới lấn vào. Mỗi chi tiết như vậy (cụm nét liền nhau) được co nửa phía sát thành đúng phần
+    thành dày thêm (theo trục chính của pháp tuyến thành), giữ nguyên khe hở cũ; nét ngang qua tâm cụm kéo theo."""
+    if not tc:
+        return
+    t0, t1 = float(tc.get("old") or 0.0), float(tc.get("new") or 0.0)
+    delta = t1 - t0
+    ops = edit_batch.get("skin_offsets") or []
+    if t0 <= 0 or delta < 0.05 or not ops:
+        return
+    from ezdxf.math import Matrix44, Vec3
+
+    def _world_pairs() -> List[Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]]:
+        out: List[Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]] = []
+        inserts_of: Dict[str, List[Any]] = {}
+        for ins in msp.query("INSERT"):
+            inserts_of.setdefault(str(ins.dxf.name), []).append(ins)
+        for o in ops:
+            em = doc.entitydb.get(str(o.get("handle") or ""))
+            er = doc.entitydb.get(str(o.get("ref_handle") or ""))
+            if em is None or er is None:
+                continue
+            try:
+                pm = _curve_samples(em, max(0.25, 0.5 * t0))
+                pr = _curve_samples(er, max(0.25, 0.5 * t0))
+            except Exception:
+                continue
+            if len(pm) < 2 or len(pr) < 2:
+                continue
+            if em.dxf.owner == msp.layout_key:
+                out.append((pm, pr))
+                continue
+            owner = doc.entitydb.get(em.dxf.owner)
+            bname = str(getattr(getattr(owner, "dxf", None), "name", "") or "")
+            for ins in inserts_of.get(bname, []):
+                sx, sy = float(ins.dxf.get("xscale", 1.0)), float(ins.dxf.get("yscale", 1.0))
+                if abs(abs(sx) - 1.0) > 1e-6 or abs(abs(sy) - 1.0) > 1e-6:
+                    continue  # chỉ chèn tỉ lệ 1:1 (độ dày đo thật)
+                m44: Matrix44 = ins.matrix44()
+                tw = lambda pts: [(float(v.x), float(v.y)) for v in (m44.transform(Vec3(p[0], p[1], 0)) for p in pts)]
+                out.append((tw(pm), tw(pr)))
+        return out
+
+    pairs = _world_pairs()
+    if not pairs:
+        return
+
+    busy: Set[str] = set()
+    for o in ops:
+        busy.add(str(o.get("handle") or "").upper())
+        busy.add(str(o.get("ref_handle") or "").upper())
+        busy.update(str(h).upper() for h in o.get("neighbor_handles") or [])
+    for ue in edit_batch.get("universal_dimension_edits") or []:
+        busy.update(str(h).upper() for h in ue.get("scope_entity_handles") or [])
+    for key in ("stretches", "point_moves", "isometric_stretches"):
+        for st in edit_batch.get(key) or []:
+            busy.update(str(h).upper() for h in st.get("target_handles") or [])
+
+    def _verts(e: Any) -> List[Tuple[float, float]]:
+        tp = e.dxftype()
+        if tp == "LINE":
+            return [(float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y))]
+        if tp == "LWPOLYLINE":
+            return [(float(p[0]), float(p[1])) for p in e.get_points("xy")]
+        if tp == "ARC":
+            return [(float(e.start_point.x), float(e.start_point.y)), (float(e.end_point.x), float(e.end_point.y))]
+        if tp == "CIRCLE":
+            c = e.dxf.center
+            return [(float(c.x), float(c.y))]
+        return []
+
+    items: List[Tuple[str, Any, List[Tuple[float, float]]]] = []
+    for e in msp.query("LINE LWPOLYLINE ARC CIRCLE"):
+        h = str(e.dxf.handle).upper()
+        if h in busy:
+            continue
+        vs = _verts(e)
+        if vs:
+            items.append((h, e, vs))
+    G = max(5.0, 10.0 * t0)
+    grid: Dict[Tuple[int, int], List[int]] = {}
+    for k, (_, _, vs) in enumerate(items):
+        for p in vs:
+            grid.setdefault((int(p[0] // G), int(p[1] // G)), []).append(k)
+
+    def _closest(p: Tuple[float, float], poly: List[Tuple[float, float]]) -> Tuple[float, Tuple[float, float]]:
+        best = (1e18, poly[0])
+        for a, b in zip(poly, poly[1:]):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L2 = dx * dx + dy * dy
+            u = 0.0 if L2 < 1e-18 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2))
+            q = (a[0] + u * dx, a[1] + u * dy)
+            d = math.hypot(p[0] - q[0], p[1] - q[1])
+            if d < best[0]:
+                best = (d, q)
+        return best
+
+    # Đỉnh bị mặt trong mới lấn vào (nằm phía trong, cách mặt trong cũ <= phần dày thêm)
+    pen: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+    outer_touch: Set[int] = set()
+    for pm, pr in pairs:
+        xs = [p[0] for p in pm]; ys = [p[1] for p in pm]
+        cells = {(i, j) for i in range(int((min(xs) - delta - 1) // G), int((max(xs) + delta + 1) // G) + 1)
+                 for j in range(int((min(ys) - delta - 1) // G), int((max(ys) + delta + 1) // G) + 1)}
+        cand = {k for c in cells for k in grid.get(c, [])}
+        for k in cand:
+            for v in items[k][2]:
+                dm, q = _closest(v, pm)
+                if dm > delta + 0.05:
+                    continue
+                dr, r = _closest(q, pr)
+                dv, _ = _closest(v, pr)
+                if dr < 0.5 * t0:
+                    continue  # đầu mút nét đôi (nắp): không xác định được pháp tuyến thành
+                n = ((q[0] - r[0]) / dr, (q[1] - r[1]) / dr)
+                side = (v[0] - q[0]) * n[0] + (v[1] - q[1]) * n[1]
+                if dv <= 0.05 or (dm > 0.05 and side < -0.05):
+                    outer_touch.add(k)  # nét chạm mặt ngoài / nằm trong thân tấm: là chính tấm hoặc nét cắt ngang
+                    continue
+                pen.setdefault(k, []).append((v, n))
+    if not pen:
+        return
+
+    # Cụm nét liền nhau chứa đỉnh bị lấn
+    parent = list(range(len(items)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for k, (_, _, vs) in enumerate(items):
+        for p in vs:
+            gx, gy = int(p[0] // G), int(p[1] // G)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for j in grid.get((gx + dx, gy + dy), []):
+                        if j != k and any(math.hypot(p[0] - q[0], p[1] - q[1]) <= 0.05 for q in items[j][2]):
+                            ra, rb = find(k), find(j)
+                            if ra != rb:
+                                parent[ra] = rb
+    clusters: Dict[int, List[int]] = {}
+    for k in range(len(items)):
+        clusters.setdefault(find(k), []).append(k)
+
+    moves: List[Dict[str, Any]] = []
+    log_rows = []
+    for root, members in clusters.items():
+        hits = [(v, n) for k in members for v, n in pen.get(k, [])]
+        if not hits or any(k in outer_touch for k in members) or len(members) > 400:
+            continue
+        allv = [p for k in members for p in items[k][2]]
+        cx = (min(p[0] for p in allv) + max(p[0] for p in allv)) / 2.0
+        cy = (min(p[1] for p in allv) + max(p[1] for p in allv)) / 2.0
+        groups: Dict[Tuple[int, int], List[float]] = {}
+        for v, n in hits:
+            ax = 0 if abs(n[0]) >= abs(n[1]) else 1
+            s = 1 if n[ax] > 0 else -1
+            # đỉnh phải ở phía thành (đối diện tâm cụm theo hướng pháp tuyến)
+            if (v[ax] - (cx if ax == 0 else cy)) * s >= 0:
+                continue
+            groups.setdefault((ax, s), []).append(delta / max(abs(n[ax]), 0.5))
+        for (ax, s), shifts in groups.items():
+            sh = sorted(shifts)[len(shifts) // 2] * s
+            c_ax = cx if ax == 0 else cy
+            if any(items[k][1].dxftype() in ("ARC", "CIRCLE") and any((p[ax] - c_ax) * s < 0 for p in items[k][2])
+                   for k in members):
+                continue  # cung/tròn ở nửa cần dời: lệnh dời điểm không giữ được hình -> bỏ qua an toàn
+            seen_pts: Set[Tuple[float, float]] = set()
+            for k in members:
+                for p in items[k][2]:
+                    if (p[ax] - c_ax) * s >= 0:
+                        continue
+                    key = (round(p[0], 4), round(p[1], 4))
+                    if key in seen_pts:
+                        continue
+                    seen_pts.add(key)
+                    to = [p[0] + (sh if ax == 0 else 0.0), p[1] + (sh if ax == 1 else 0.0)]
+                    tg = sorted({items[j][0] for j in members if any(abs(q[0] - p[0]) <= 0.01 and abs(q[1] - p[1]) <= 0.01
+                                                                      for q in items[j][2])})
+                    moves.append({"from": [round(p[0], 4), round(p[1], 4)], "to": [round(to[0], 4), round(to[1], 4)],
+                                  "tolerance": 0.01, "target_handles": tg})
+            log_rows.append((len(members), "xy"[ax], round(sh, 3)))
+    if moves:
+        edit_batch["point_moves"] = list(edit_batch.get("point_moves") or []) + moves
+        logger.info("Skin clearance: co chi tiết sát mặt trong tấm vừa dày lên: %s", log_rows)
+
+
 def _thickness_intent(request_text: str) -> bool:
     """Yêu cầu là đổi độ dày: nói rõ "dày"/"thk"/"t=", hoặc chỉ ghi số "đổi X thành Y" không nêu kích thước nào khác."""
     low = str(request_text or "").lower()
@@ -8302,6 +8856,20 @@ def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], 
     for o in ops:
         o["neighbor_handles"] = [h for h in o["neighbor_handles"] if h not in moved_set]
     edit_batch["skin_offsets"] = ops
+    skin_sids: Set[str] = set()
+    for o in ops:
+        e_o = doc.entitydb.get(o["handle"])
+        if e_o is None or e_o.dxf.owner != msp.layout_key:
+            continue
+        try:
+            bb_o = _dxf_entity_bbox(e_o, doc=doc)
+        except Exception:
+            bb_o = None
+        sh_o = _sheet_of((bb_o[0] + bb_o[2]) / 2.0, (bb_o[1] + bb_o[3]) / 2.0) if bb_o else None
+        if sh_o:
+            skin_sids.add(str(sh_o.get("id")))
+    # Cho bước "kích thước lắp khít" (chi tiết khác lọt trong lòng tấm vừa dày lên); bước đó lấy ra rồi xoá khoá này
+    edit_batch["_thickness_change"] = {"old": float(t_old), "new": float(t_new), "sheets": sorted(skin_sids)}
     if drop_ue_dims:
         edit_batch["universal_dimension_edits"] = [
             u for u in ues if str(u.get("target_dim_handle") or "").upper() not in drop_ue_dims

@@ -42,6 +42,9 @@ namespace AIDWGEditor.DimensionEngine.Editor
         [JsonPropertyName("part_replicas")]
         public List<PartReplicaOperation> PartReplicas { get; set; } = new();
 
+        [JsonPropertyName("ellipse_resizes")]
+        public List<EllipseResizeOperation> EllipseResizes { get; set; } = new();
+
         [JsonPropertyName("dimension_handles_to_refresh")]
         public List<string> DimensionHandlesToRefresh { get; set; } = new();
 
@@ -498,6 +501,16 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     ApplyPointMoveOp(db, tr, pmOp, modifiedIds, result.ChangeSummary);
                 }
 
+                // 0.72. Đổi trục elip (tấm oval lắp khít đổi theo độ dày vỏ bao, kể cả elip trong block)
+                foreach (var elOp in request.EllipseResizes)
+                {
+                    try { EllipseResizeHelper.Apply(db, tr, elOp, modifiedIds, result.ChangeSummary); }
+                    catch (System.Exception elEx)
+                    {
+                        result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua đổi elip {elOp.Handle}: {elEx.Message}]";
+                    }
+                }
+
                 // 0.75. Độ dày tấm thể hiện bằng nét đôi: đặt lại nét trong/ngoài cách đúng độ dày mới
                 foreach (var skOp in request.SkinOffsets)
                 {
@@ -846,8 +859,13 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         }
                         return false;
                     }
+                    // Chân kích thước đã được dời tường minh (0.7 point_moves, vd mép tấm oval lắp khít 911 -> 909 vẽ trong
+                    // block): neo lại vào điểm bắt cũ trong block sẽ trả số đo về giá trị cũ.
+                    var pmDimHandles = new HashSet<string>(
+                        request.PointMoves.SelectMany(o => o.TargetHandles ?? new List<string>()), StringComparer.OrdinalIgnoreCase);
                     var step2Bindings = anchorBindings
-                        .Where(b => !isoDimHandles.Contains(b.DimensionHandle) && !concentricState.SolverPlacedDims.Contains(b.DimensionId))
+                        .Where(b => !isoDimHandles.Contains(b.DimensionHandle) && !pmDimHandles.Contains(b.DimensionHandle)
+                                    && !concentricState.SolverPlacedDims.Contains(b.DimensionId))
                         .Where(b => skinDimHandles.Count + skinEntHandles.Count == 0 ||
                                     (!skinDimHandles.Contains(b.DimensionHandle) && !TouchesSkin(b)))
                         .ToList();
