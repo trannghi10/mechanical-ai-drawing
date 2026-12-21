@@ -5824,9 +5824,26 @@ def _propagate_edits_across_all_dwg_sheets(
     except Exception as fp_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Feature-position move planning skipped: %s", fp_err)
     try:
+        _drop_angle_dims_without_angle_intent(doc, edit_batch, request_text)
+    except Exception as ang_err:
+        logger.warning("Angle-dimension guard skipped: %s", ang_err)
+    try:
         _plan_sheet_thickness_skins(doc, msp, edit_batch, sheet_list, request_text)
     except Exception as sk_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Sheet-thickness skin planning skipped: %s", sk_err)
+    try:
+        # Cùng chi tiết vẽ lại ở chỗ KHÔNG ghi số (tờ lắp ráp, trong block, xoay/lật/khác tỉ lệ): nhận theo hình dạng và
+        # đổi y hệt hình vừa sửa.
+        from backend.services.part_replica_planner import plan_part_replicas
+        try:
+            from cad.discard_marks import single_slash_regions
+            canc_boxes = [tuple(float(v) for v in r["bbox"][:4]) for r in single_slash_regions(doc)
+                          if str(r.get("layout") or "Model").lower() == "model" and r.get("bbox")]
+        except Exception:
+            canc_boxes = []
+        plan_part_replicas(doc, msp, edit_batch, canc_boxes, sheet_list)
+    except Exception as rep_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Same-part replica planning skipped: %s", rep_err)
     try:
         kept_tu = [t for t in (edit_batch.get("text_updates") or [])
                    if not _is_revision_history_note(doc, msp, str(t.get("handle") or ""))]
@@ -7884,6 +7901,28 @@ def _same_part_skin_copies(doc: Any, msp: Any, ops: List[Dict[str, Any]], sheets
     if out:
         logger.info("Same-part thickness copies (other sheets / blocks): %d skin offsets", len(out))
     return out
+
+
+_ANGLE_INTENT_RX = re.compile(r"góc|°|\bdeg|\bangle|\d\s*độ(?!\s*(dày|cao|sâu|rộng|dài|lệch|côn))", re.IGNORECASE)
+
+
+def _drop_angle_dims_without_angle_intent(doc: Any, edit_batch: Dict[str, Any], request_text: str) -> None:
+    """Kích thước GÓC (90°, 270°...) không phải chiều dài: yêu cầu không nói gì về góc thì không được đưa vào lệnh sửa
+    (vd "đổi từ 2 thành 3" từng biến góc 90° = 1.571 rad thành "độ dày 1.571 → 3")."""
+    if _ANGLE_INTENT_RX.search(unicodedata.normalize("NFC", str(request_text or ""))):
+        return
+    ues = edit_batch.get("universal_dimension_edits") or []
+    kept, dropped = [], []
+    for ue in ues:
+        dm = doc.entitydb.get(str(ue.get("target_dim_handle") or "").upper())
+        if dm is not None and dm.dxftype() in ("DIMENSION", "ARC_DIMENSION") and (
+                dm.dxftype() == "ARC_DIMENSION" or (int(dm.dxf.get("dimtype", 0)) & 7) in (2, 5)):
+            dropped.append(str(ue.get("target_dim_handle")))
+            continue
+        kept.append(ue)
+    if dropped:
+        edit_batch["universal_dimension_edits"] = kept
+        logger.info("Dropped angle dimensions from a non-angle request: %s", dropped)
 
 
 def _thickness_intent(request_text: str) -> bool:

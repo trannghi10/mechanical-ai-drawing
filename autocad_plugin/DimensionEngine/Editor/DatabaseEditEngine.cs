@@ -39,6 +39,9 @@ namespace AIDWGEditor.DimensionEngine.Editor
         [JsonPropertyName("skin_offsets")]
         public List<SkinOffsetOperation> SkinOffsets { get; set; } = new();
 
+        [JsonPropertyName("part_replicas")]
+        public List<PartReplicaOperation> PartReplicas { get; set; } = new();
+
         [JsonPropertyName("dimension_handles_to_refresh")]
         public List<string> DimensionHandlesToRefresh { get; set; } = new();
 
@@ -463,6 +466,9 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     foreach (var h in radialOp.CrossbarStretchHandles) radialManagedHandles.Add(h);
                 }
 
+                // Bản sao cùng chi tiết (không ghi số): chụp hình nét nguồn trước khi sửa
+                var replicaSnaps = PartReplicaHelper.Capture(db, tr, request.PartReplicas);
+
                 // 0.5. Thực thi biến đổi hình học tổng quát theo phương Dimension gốc (UniversalDeformationSolver)
                 foreach (var uEdit in request.UniversalDimensionEdits)
                 {
@@ -804,6 +810,13 @@ namespace AIDWGEditor.DimensionEngine.Editor
                             modifiedIds.Add(cbId);
                         }
                     }
+                }
+
+                // 1.7. Bản sao cùng chi tiết ở tờ khác / trong block: đổi y hệt nét nguồn vừa sửa
+                try { PartReplicaHelper.Apply(db, tr, replicaSnaps, modifiedIds, result.ChangeSummary); }
+                catch (System.Exception repEx)
+                {
+                    result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua đồng bộ bản sao chi tiết: {repEx.Message}]";
                 }
 
                 // 2. Tự động neo lại toàn bộ chân đường Dim đã gắn kết và biên dịch lại Block *D...
