@@ -7745,6 +7745,147 @@ def _bridge_lines(sheet_ends: List[Tuple[str, Tuple[float, float], Tuple[float, 
     return out
 
 
+def _same_part_skin_copies(doc: Any, msp: Any, ops: List[Dict[str, Any]], sheets: List[Dict[str, Any]],
+                           affected_ids: Set[str], all_skin: List[Tuple[Any, Tuple[float, float, float, float]]],
+                           t_old: float, t_new: float, is_cancelled: Any) -> List[Dict[str, Any]]:
+    """Tìm bản vẽ lại của chi tiết vừa đổi độ dày ở chỗ KHÔNG ghi số: tờ khác (lắp ráp, hàn) hoặc bên trong block.
+
+    Dấu hiệu nhận dạng là hình dạng, không phải số ghi: mỗi lệnh nét đôi đã lập cho ra một cặp (nét dời, nét giữ) với
+    chiều dài và loại nét cụ thể. Ở tờ / block khác, cặp nét có cùng loại, cùng chiều dài (sai lệch rất nhỏ) và cách nhau
+    đúng độ dày cũ chính là chi tiết đó -> lập thêm lệnh dời tương ứng. Block được sửa trong định nghĩa block (mọi chỗ chèn
+    đều là cùng chi tiết); khoảng cách đổi theo tỉ lệ chèn (chỉ nhận block có một tỉ lệ đều duy nhất).
+    """
+    max_seg = max(0.5, t_old * 0.75)
+
+    def _len(pts: List[Tuple[float, float]]) -> float:
+        return sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:]))
+
+    sigs: List[Tuple[float, float, str, str, str]] = []
+    done: Set[str] = set()
+    for o in ops:
+        mv, rf = doc.entitydb.get(o["handle"]), doc.entitydb.get(o["ref_handle"])
+        if mv is None or rf is None:
+            continue
+        done.update({o["handle"], o["ref_handle"]})
+        pm, pr = _curve_samples(mv, max_seg), _curve_samples(rf, max_seg)
+        if len(pm) < 2 or len(pr) < 2:
+            continue
+        lm, lr = _len(pm), _len(pr)
+        if max(lm, lr) < 20.0 * t_old:
+            continue  # đoạn ngắn: hình dạng chưa đủ đặc trưng để nhận ra cùng chi tiết
+        sigs.append((lm, lr, str(o.get("mode") or "ref"), mv.dxftype(), rf.dxftype()))
+    if not sigs:
+        return []
+
+    def _sheet_at(x: float, y: float) -> Optional[Dict[str, Any]]:
+        best = None
+        for s in sheets:
+            b = s["bbox"]
+            if b[0] <= x <= b[2] and b[1] <= y <= b[3]:
+                area = (b[2] - b[0]) * (b[3] - b[1])
+                if best is None or area < best[0]:
+                    best = (area, s)
+        return best[1] if best else None
+
+    # Nhóm nét để dò: (danh sách nét, tỉ lệ -> đơn vị thật)
+    groups: List[Tuple[List[Any], float]] = []
+    for s in sheets:
+        sid = str(s.get("id") or "")
+        if not sid or sid in affected_ids or str(s.get("kind") or "sheet") != "sheet" or is_cancelled(s["bbox"]):
+            continue
+        b = s["bbox"]
+        ents = [e for e, bb in all_skin if b[0] <= bb[0] and bb[2] <= b[2] and b[1] <= bb[1] and bb[3] <= b[3]]
+        if ents:
+            groups.append((ents, 1.0))
+    block_scales: Dict[str, Set[Tuple[float, float]]] = {}
+    for ins in msp.query("INSERT"):
+        name = str(ins.dxf.get("name") or "")
+        if not name or name.startswith("*"):
+            continue
+        pos = ins.dxf.get("insert")
+        sh = _sheet_at(float(pos.x), float(pos.y)) if pos is not None else None
+        if sh is None or is_cancelled(sh["bbox"]):
+            continue
+        block_scales.setdefault(name, set()).add(
+            (round(abs(float(ins.dxf.get("xscale", 1.0))), 6), round(abs(float(ins.dxf.get("yscale", 1.0))), 6)))
+    for name, scs in block_scales.items():
+        if len(scs) != 1:
+            continue
+        sx, sy = next(iter(scs))
+        if sx <= 1e-9 or abs(sx - sy) > 1e-6:
+            continue
+        blk = doc.blocks.get(name)
+        if blk is None:
+            continue
+        try:
+            if blk.block.is_xref or blk.block.is_layout_block:
+                continue
+        except Exception:
+            pass
+        ents = [e for e in blk if e.dxftype() in _SKIN_TYPES]
+        if len(ents) >= 2:
+            groups.append((ents, sx))
+
+    out: List[Dict[str, Any]] = []
+    for ents, scale in groups:
+        cur = []
+        for e in ents:
+            h = str(e.dxf.handle).upper()
+            if h in done:
+                continue
+            pts = _curve_samples(e, max_seg / scale)
+            if len(pts) < 2:
+                continue
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            cur.append((h, e, pts, _len(pts) * scale, (min(xs), min(ys), max(xs), max(ys))))
+        if len(cur) < 2:
+            continue
+        g_ends = []
+        for e in ents:
+            if e.dxftype() in ("LINE", "LWPOLYLINE", "ARC", "SPLINE"):
+                p2 = _curve_samples(e, 1e9)
+                if p2:
+                    g_ends.append((str(e.dxf.handle).upper(), p2[0], p2[-1]))
+        t_loc = t_old / scale
+        moved: Set[str] = set()
+        for lm, lr, mode, tm, tr_ in sigs:
+            mvs = [c for c in cur if c[1].dxftype() == tm and abs(c[3] - lm) <= max(0.2, 0.002 * lm)]
+            rfs = [c for c in cur if c[1].dxftype() == tr_ and abs(c[3] - lr) <= max(0.2, 0.002 * lr)]
+            for m in mvs:
+                if m[0] in moved:
+                    continue
+                for r in rfs:
+                    if r[0] == m[0] or r[0] in moved:
+                        continue
+                    bm, br = m[4], r[4]
+                    pad = 1.5 * t_loc
+                    if bm[0] - pad > br[2] or br[0] - pad > bm[2] or bm[1] - pad > br[3] or br[1] - pad > bm[3]:
+                        continue
+                    n = len(m[2])
+                    core = m[2][int(n * 0.12): max(int(n * 0.12) + 1, int(n * 0.88))]
+                    g = sorted(_dist_to_polyline(p, r[2]) for p in core[:: max(1, len(core) // 24)])
+                    if len(g) < 3:
+                        continue
+                    med = g[len(g) // 2] * scale
+                    spread = (g[int(len(g) * 0.9)] - g[int(len(g) * 0.1)]) * scale
+                    if not (0.85 * t_old <= med <= 1.15 * t_old and spread <= 0.2 * t_old):
+                        continue
+                    ends = [m[2][0], m[2][-1]]
+                    neighbors = [h2 for h2, q0, q1 in g_ends if h2 not in (m[0], r[0]) and
+                                 any(math.hypot(e[0] - q[0], e[1] - q[1]) <= 0.05 / scale for e in ends for q in (q0, q1))]
+                    neighbors += _bridge_lines(g_ends, m[2], r[2], t_loc, {m[0], r[0]} | set(neighbors))
+                    op = {"handle": m[0], "ref_handle": r[0], "distance": round(float(t_new) / scale, 6),
+                          "neighbor_handles": neighbors, "dim_handles": [], "_thick": []}
+                    if mode == "self":
+                        op["mode"] = "self"
+                    out.append(op)
+                    moved.add(m[0])
+                    break
+    if out:
+        logger.info("Same-part thickness copies (other sheets / blocks): %d skin offsets", len(out))
+    return out
+
+
 def _thickness_intent(request_text: str) -> bool:
     """Yêu cầu là đổi độ dày: nói rõ "dày"/"thk"/"t=", hoặc chỉ ghi số "đổi X thành Y" không nêu kích thước nào khác."""
     low = str(request_text or "").lower()
@@ -7831,26 +7972,70 @@ def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], 
         sh = _sheet_of(float(ins.x), float(ins.y))
         if sh:
             affected[str(sh.get("id"))] = sh
-    if not pair_votes or not affected:
+    if not pair_votes:
+        # Fallback cho bản vẽ không có số DIM hay text quy cách: lấy trực tiếp cặp (t_old -> t_new) từ câu lệnh độ dày
+        from backend.services.dwg_constraint_solver import resolve_request_transitions
+        for tr_r in (resolve_request_transitions(request_text or "") or []):
+            try:
+                ro = float(tr_r.get("old") or 0.0)
+                rn = float(tr_r.get("new") or 0.0)
+                if 0.3 <= ro <= 12.0 and 0.3 <= rn <= 12.0 and abs(rn - ro) >= 0.05:
+                    pair_votes[(ro, rn)] = pair_votes.get((ro, rn), 0) + 1
+            except Exception:
+                pass
+    if not pair_votes:
         return
     (t_old, t_new), _ = max(pair_votes.items(), key=lambda kv: kv[1])
-    # Cùng chi tiết ở tờ khác (công đoạn trước/sau, hình chiếu riêng) dù tờ đó không ghi số độ dày: nhận theo mã chi tiết
-    # (8.1.08293) hoặc tên chi tiết (trước dấu ngoặc) của tờ đã có thay đổi
+    if not affected:
+        # Khi toàn bộ bản vẽ không gắn DIM hay text 2x/3x cho chi tiết độ dày này -> quét trực tiếp các tờ trong file
+        for s in sheets:
+            sid_x = str(s.get("id") or "")
+            if sid_x and str(s.get("kind") or "sheet") == "sheet" and s.get("category") != "reference":
+                affected[sid_x] = s
+    if not affected:
+        return
+    # Cùng chi tiết hoặc cụm lắp ráp ở tờ khác (công đoạn trước/sau, bản vẽ hàn/lắp ghép tổng thể) dù tờ đó KHÔNG ghi số độ dày:
+    # 1) Lan theo mã chi tiết / tên sản phẩm của mọi tờ đã có thay đổi (cả tờ sửa DIM lẫn tờ sửa BOM/quy cách như Tờ 01/06 -> Tờ 02/06)
+    # 2) Lan sang các bản vẽ lắp ráp/hàn có nhắc tới mã chi tiết đã bị đổi độ dày trong source_codes/texts
     def _part_keys(s: Dict[str, Any]) -> Set[str]:
         nm = str(s.get("name") or "")
         keys = {"code:" + c for c in re.findall(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?", nm)}
+        for sc in (s.get("source_codes") or []):
+            for c in re.findall(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?", str(sc or "")):
+                if c in nm:
+                    keys.add("code:" + c)
         base = _norm_vn(nm.split("(")[0]).strip()
         if len(base.split()) >= 2:
             keys.add("name:" + base)
         return keys
+    def _own_detail_codes(s: Dict[str, Any]) -> Set[str]:
+        nm = str(s.get("name") or "")
+        codes = set(re.findall(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?", nm))
+        if not codes:
+            txt_head = " ".join(str(x or "") for x in (s.get("texts") or [])[:12])
+            for sc in (s.get("source_codes") or []):
+                for c in re.findall(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?", str(sc or "")):
+                    if c in txt_head:
+                        codes.add(c)
+        return codes
     aff_keys: Set[str] = set()
-    for s_id_k in ue_sheet_ids:  # chỉ tờ CHI TIẾT có kích thước độ dày được sửa (không lan từ bảng vật tư tờ lắp ráp)
-        aff_keys |= _part_keys(affected[s_id_k])
-    if aff_keys:
+    modified_detail_codes: Set[str] = set()
+    for s_id_k, sh_k in list(affected.items()):
+        aff_keys |= _part_keys(sh_k)
+        if s_id_k in ue_sheet_ids or len(_own_detail_codes(sh_k)) <= 2:
+            modified_detail_codes |= _own_detail_codes(sh_k)
+    if aff_keys or modified_detail_codes:
         for s in sheets:
             sid_x = str(s.get("id") or "")
-            if sid_x and sid_x not in affected and str(s.get("kind") or "sheet") == "sheet" and (_part_keys(s) & aff_keys):
+            if not sid_x or sid_x in affected or str(s.get("kind") or "sheet") != "sheet" or s.get("category") == "reference":
+                continue
+            if _part_keys(s) & aff_keys:
                 affected[sid_x] = s
+                continue
+            if modified_detail_codes:
+                s_refs = " ".join([str(x or "") for x in (s.get("source_codes") or [])] + [str(x or "") for x in (s.get("texts") or [])])
+                if any(c in s_refs for c in modified_detail_codes):
+                    affected[sid_x] = s
     if abs(t_new - t_old) < 0.05:
         return
 
@@ -7884,17 +8069,26 @@ def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], 
     lo_d, hi_d = 0.65 * t_old, 1.35 * t_old
     max_seg = max(0.5, t_old * 0.75)
 
+    def _is_sheet_cancelled(sh_box: Any) -> bool:
+        sx0, sy0, sx1, sy1 = float(sh_box[0]), float(sh_box[1]), float(sh_box[2]), float(sh_box[3])
+        sh_area = max((sx1 - sx0) * (sy1 - sy0), 1e-6)
+        for c in cancelled:
+            ix = max(0.0, min(sx1, c[2]) - max(sx0, c[0]))
+            iy = max(0.0, min(sy1, c[3]) - max(sy0, c[1]))
+            if (ix * iy) / sh_area >= 0.70:
+                return True
+        return False
+
     for sid, sh in affected.items():
         b = sh["bbox"]
-        cx_s, cy_s = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
-        if any(c[0] <= cx_s <= c[2] and c[1] <= cy_s <= c[3] for c in cancelled):
+        if _is_sheet_cancelled(b):
             continue
         curves: List[Tuple[str, Any, Tuple[float, float, float, float], List[Tuple[float, float]], float]] = []
         for ent, bb in all_skin:
             if not (b[0] <= bb[0] and bb[2] <= b[2] and b[1] <= bb[1] and bb[3] <= b[3]):
                 continue
             ext = max(bb[2] - bb[0], bb[3] - bb[1])
-            if ext < 6.0 * t_old or ext > 0.9 * max(b[2] - b[0], b[3] - b[1]):
+            if ext < 3.0 * t_old or ext > 0.9 * max(b[2] - b[0], b[3] - b[1]):
                 continue  # nét nắp ngắn / khung tờ
             pts = _curve_samples(ent, max_seg)
             if len(pts) < 2:
@@ -8045,6 +8239,13 @@ def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], 
                 "_thick": thick_here,
             })
             drop_ue_dims.update(thick_here)
+
+    # Lượt 3: CÙNG CHI TIẾT vẽ lại ở tờ khác không ghi số độ dày (bản vẽ lắp/hàn), kể cả nằm TRONG BLOCK -> nhận ra bằng
+    # hình dạng: cặp nét có chiều dài trùng cặp vừa đổi và cách nhau đúng độ dày cũ.
+    try:
+        ops += _same_part_skin_copies(doc, msp, ops, sheets, set(affected), all_skin, t_old, t_new, _is_sheet_cancelled)
+    except Exception as exc:  # pragma: no cover - không để lượt phụ làm hỏng kế hoạch chính
+        logger.warning("Same-part skin copy scan skipped: %s", exc)
 
     # Nét đã thuộc lệnh kéo kích thước KHÁC (không bị thay bằng nét đôi) thì không động lần hai
     kept_scope: Set[str] = {

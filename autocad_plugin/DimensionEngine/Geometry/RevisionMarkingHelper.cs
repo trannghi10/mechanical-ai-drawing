@@ -171,6 +171,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             var modGeomExtents = new List<Extents3d>();
             var modTextExtents = new List<Extents3d>();
 
+            Dictionary<ObjectId, List<BlockReference>>? blockRefsByOwner = null;
             foreach (var id in modifiedIds)
             {
                 if (id.IsErased) continue;
@@ -184,6 +185,38 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     if (modDimPoints.Any(p => p.Pos.DistanceTo(dim.TextPosition) < 18.0))
                         continue;
                     modDimPoints.Add((dim.TextPosition, GetTightDimTextBounds(tr, dim), $"{dim.Measurement:G5}"));
+                }
+                else if (mEnt is Curve && mEnt.OwnerId != msp.ObjectId)
+                {
+                    // Nét sửa nằm TRONG định nghĩa block (vd chi tiết chèn vào bản vẽ lắp): ghi lần sửa ở mọi tờ có block
+                    // chèn trong Model -> lấy vùng nét đó theo từng chỗ chèn.
+                    if (blockRefsByOwner == null)
+                    {
+                        blockRefsByOwner = new Dictionary<ObjectId, List<BlockReference>>();
+                        foreach (ObjectId eid in msp)
+                        {
+                            if (tr.GetObject(eid, OpenMode.ForRead) is BlockReference br0 && !br0.IsErased)
+                            {
+                                if (!blockRefsByOwner.TryGetValue(br0.BlockTableRecord, out var lst0))
+                                    blockRefsByOwner[br0.BlockTableRecord] = lst0 = new List<BlockReference>();
+                                lst0.Add(br0);
+                            }
+                        }
+                    }
+                    if (blockRefsByOwner.TryGetValue(mEnt.OwnerId, out var refs))
+                    {
+                        foreach (var br1 in refs)
+                        {
+                            try
+                            {
+                                var e2 = mExt;
+                                e2.TransformBy(br1.BlockTransform);
+                                if (e2.MaxPoint.X - e2.MinPoint.X < 2800.0 && e2.MaxPoint.Y - e2.MinPoint.Y < 2200.0)
+                                    modGeomExtents.Add(e2);
+                            }
+                            catch { }
+                        }
+                    }
                 }
                 else if (mEnt is Curve || mEnt is BlockReference)
                 {

@@ -817,8 +817,26 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     var isoDimHandles = new HashSet<string>(
                         request.IsometricStretches.Where(o => !string.IsNullOrEmpty(o.DimHandle)).Select(o => o.DimHandle!),
                         StringComparer.OrdinalIgnoreCase);
+                    // Nét đôi độ dày (0.75) đã tự đặt chân kích thước lên nét mới; nét cũ đã bị thay/dời. Neo lại theo điểm bắt
+                    // CŨ sẽ trả độ dày về 2 (chân bám nét đã xoá) hoặc kéo kích thước tham khảo bám vào vách trong block lệch đi.
+                    var skinDimHandles = new HashSet<string>(
+                        request.SkinOffsets.SelectMany(o => o.DimHandles ?? new List<string>()), StringComparer.OrdinalIgnoreCase);
+                    var skinEntHandles = new HashSet<string>(
+                        request.SkinOffsets.SelectMany(o => new[] { o.Handle }.Concat(o.NeighborHandles ?? new List<string>())),
+                        StringComparer.OrdinalIgnoreCase);
+                    bool TouchesSkin(DimensionAnchorBinding b)
+                    {
+                        foreach (var a in new[] { b.Anchor1, b.Anchor2, b.Anchor3, b.Anchor4, b.CenterAnchor, b.LineOrArcAnchor })
+                        {
+                            if (a == null || a.TargetEntityId.IsNull) continue;
+                            if (skinEntHandles.Contains(a.TargetEntityId.Handle.ToString())) return true;
+                        }
+                        return false;
+                    }
                     var step2Bindings = anchorBindings
                         .Where(b => !isoDimHandles.Contains(b.DimensionHandle) && !concentricState.SolverPlacedDims.Contains(b.DimensionId))
+                        .Where(b => skinDimHandles.Count + skinEntHandles.Count == 0 ||
+                                    (!skinDimHandles.Contains(b.DimensionHandle) && !TouchesSkin(b)))
                         .ToList();
                     var reboundHandles = DimensionAnchorBinder.RebindAndRecomputeDimensions(
                         db, tr, step2Bindings, reboundDetails);
