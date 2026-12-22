@@ -483,6 +483,13 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 return;
             }
 
+            // 2a'. Kích thước đo khẩu độ của thanh uốn cong (hai chân nằm ở hai đầu một chuỗi cung): uốn lại cung cho mở rộng đều
+            // hai bên, giữ chiều sâu cung và bề dày thanh. Cắt - dời như hình thẳng sẽ làm cung gãy / dày lên một phía.
+            if (TryApplyBowSpanChange(db, tr, p1, p2, axis, deltaTotal, edit.TargetDimHandle, targetDim, scopeEntities, modifiedIds, summary, batchState))
+            {
+                return;
+            }
+
             // 2b. Tách đúng cụm hình chiếu nối liền với đường kích thước tuyến tính [p1, p2],
             // tránh trường hợp View bị gộp chung Hình chiếu bằng + Hình chiếu đứng làm kéo lệch cả hình chiếu khác.
             var linearScopeEntities = edit.DisableIslandFilter
@@ -686,10 +693,24 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 cutPasses.Add((dualLeftCut, -1.0, 0.0, deltaTotal * 0.5));
                 cutPasses.Add((dualRightCut, 0.0, 1.0, deltaTotal * 0.5));
             }
+            else if (mode == "center" &&
+                     TryResolveInnerHoleGroupCut(linearScopeEntities, axis, perpAxis, spanLo, spanHi, deltaTotal, cutTol,
+                         out double groupLeftCut, out double groupRightCut))
+            {
+                // Cụm lỗ giữa (87.5 | 108 | 158 | 108 | 87.5) đứng yên, phần thay đổi dồn vào hai khoảng mép
+                cutPasses.Add((groupLeftCut, -1.0, 0.0, deltaTotal * 0.5));
+                cutPasses.Add((groupRightCut, 0.0, 1.0, deltaTotal * 0.5));
+            }
             else
             {
                 cutPasses.Add((anchorProj, negFactor, posFactor, deltaTotal));
             }
+
+            // Phụ kiện nhỏ hình kín nằm ngay tâm (bas trang trí Ø50 giữa khung 549): vết cắt giữa đi xuyên qua nó sẽ kéo nó
+            // dài đúng bằng lượng thay đổi (50 -> 71). Nó là chi tiết riêng, đứng yên tại tâm; khung giãn đều hai bên.
+            var centralRigid = !isDualBay && mode == "center"
+                ? CollectCentralRigidParts(linearScopeEntities, axis, perpAxis, anchorProj, dimSpan, cutTol)
+                : new HashSet<ObjectId>();
 
             foreach (var cutPass in cutPasses)
             {
@@ -747,7 +768,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
                 foreach (var ent in linearScopeEntities)
                 {
-                    if (ent is Hatch) continue;
+                    if (ent is Hatch || centralRigid.Contains(ent.ObjectId)) continue;
                     bool changed;
                     if (rigidLeaderShift.TryGetValue(ent.ObjectId, out Vector3d rigidVec))
                     {
@@ -1103,6 +1124,492 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             });
         }
 
+        /// <summary>
+        /// Hình kín nhỏ (bề rộng &lt;= 20% khoảng đo) đối xứng qua vết cắt giữa, không có nét nào nối vào hai mặt bên của nó:
+        /// phụ kiện gắn ở tâm. Trả về nó cùng mọi nét nằm trọn bên trong. Nếu có nét nối vào mặt bên (trụ giữa 720|20|720)
+        /// thì không coi là cứng, vì giữ yên sẽ làm hở mối nối.
+        /// </summary>
+        private static HashSet<ObjectId> CollectCentralRigidParts(
+            List<Entity> scope, Vector3d axis, Vector3d perpAxis, double cutProj, double dimSpan, double cutTol)
+        {
+            var rigid = new HashSet<ObjectId>();
+            var boxes = new List<(Entity Ent, double A0, double A1, double Q0, double Q1)>();
+            foreach (var ent in scope)
+            {
+                if (ent is not Curve || ent.IsErased || ent.Bounds == null) continue;
+                var ext = ent.GeometricExtents;
+                var cs = new[]
+                {
+                    new Point3d(ext.MinPoint.X, ext.MinPoint.Y, 0), new Point3d(ext.MaxPoint.X, ext.MinPoint.Y, 0),
+                    new Point3d(ext.MinPoint.X, ext.MaxPoint.Y, 0), new Point3d(ext.MaxPoint.X, ext.MaxPoint.Y, 0)
+                };
+                boxes.Add((ent,
+                    cs.Min(c => c.GetAsVector().DotProduct(axis)), cs.Max(c => c.GetAsVector().DotProduct(axis)),
+                    cs.Min(c => c.GetAsVector().DotProduct(perpAxis)), cs.Max(c => c.GetAsVector().DotProduct(perpAxis))));
+            }
+
+            foreach (var b in boxes)
+            {
+                if (b.Ent is not Polyline pl || !pl.Closed) continue;
+                double w = b.A1 - b.A0;
+                if (w <= 2.0 * cutTol || w > 0.20 * dimSpan) continue;
+                if (Math.Abs((b.A0 + b.A1) * 0.5 - cutProj) > Math.Max(0.5, 0.02 * w)) continue;
+
+                bool jointed = false;
+                foreach (var o in boxes)
+                {
+                    if (o.Ent.ObjectId == b.Ent.ObjectId) continue;
+                    if (o.A0 >= b.A0 - 0.05 && o.A1 <= b.A1 + 0.05) continue;
+                    foreach (var pt in CurveEnds(o.Ent))
+                    {
+                        double a = pt.GetAsVector().DotProduct(axis);
+                        double q = pt.GetAsVector().DotProduct(perpAxis);
+                        if ((Math.Abs(a - b.A0) <= 0.1 || Math.Abs(a - b.A1) <= 0.1) && q >= b.Q0 - 0.1 && q <= b.Q1 + 0.1)
+                        {
+                            jointed = true;
+                            break;
+                        }
+                    }
+                    if (jointed) break;
+                }
+                if (jointed) continue;
+
+                foreach (var o in boxes)
+                    if (o.A0 >= b.A0 - 0.05 && o.A1 <= b.A1 + 0.05 && o.Q0 >= b.Q0 - 0.05 && o.Q1 <= b.Q1 + 0.05)
+                        rigid.Add(o.Ent.ObjectId);
+            }
+            return rigid;
+        }
+
+        /// <summary>
+        /// Hàng &gt;= 4 lỗ bước KHÔNG đều, đối xứng qua tâm: bước lỗ là kích thước lắp ghép, không được giãn theo khung. Tìm chỗ
+        /// cắt ở khoảng trống lớn nhất giữa cụm lỗ và mỗi mép. (Hàng lỗ bước đều được chia đều lại ở bước sau, không thuộc đây.)
+        /// </summary>
+        private static bool TryResolveInnerHoleGroupCut(
+            List<Entity> scope, Vector3d axis, Vector3d perpAxis, double lo, double hi, double deltaTotal, double cutTol,
+            out double leftCut, out double rightCut)
+        {
+            leftCut = rightCut = 0.0;
+            double span = hi - lo;
+            if (span < 150.0 || Math.Abs(deltaTotal) < 0.5) return false;
+            double mid = (lo + hi) * 0.5;
+
+            var holes = new List<(double A, double Q, double R)>();
+            var marks = new List<double>();
+            foreach (var ent in scope)
+            {
+                if (ent.IsErased || ent is Hatch || ent is Dimension || ent is DBText || ent is MText || ent is Leader || ent is MLeader) continue;
+                if (ent is Circle c)
+                {
+                    double a = c.Center.GetAsVector().DotProduct(axis);
+                    marks.Add(a - c.Radius);
+                    marks.Add(a + c.Radius);
+                    if (c.Radius <= 15.0) holes.Add((a, c.Center.GetAsVector().DotProduct(perpAxis), c.Radius));
+                }
+                else if (ent is Line || ent is Polyline || ent is Arc)
+                {
+                    foreach (var pt in CurveEnds(ent)) marks.Add(pt.GetAsVector().DotProduct(axis));
+                }
+                else if (ent.Bounds != null)
+                {
+                    double a0 = ent.GeometricExtents.MinPoint.GetAsVector().DotProduct(axis);
+                    double a1 = ent.GeometricExtents.MaxPoint.GetAsVector().DotProduct(axis);
+                    marks.Add(a0);
+                    marks.Add(a1);
+                }
+            }
+
+            double groupLo = double.MaxValue, groupHi = double.MinValue;
+            foreach (var h0 in holes)
+            {
+                var lane = holes.Where(h => Math.Abs(h.Q - h0.Q) <= 0.5 && h.A > lo && h.A < hi).OrderBy(h => h.A).ToList();
+                var xs = new List<double>();
+                foreach (var h in lane)
+                    if (xs.Count == 0 || h.A - xs[^1] > 1.2) xs.Add(h.A);
+                if (xs.Count < 4) continue;
+                var gaps = xs.Zip(xs.Skip(1), (a, b) => b - a).ToList();
+                if (gaps.Max() - gaps.Min() <= 2.5) continue;
+                bool symmetric = true;
+                for (int i = 0; i < xs.Count; i++)
+                    if (Math.Abs((xs[i] + xs[xs.Count - 1 - i]) * 0.5 - mid) > 1.0) { symmetric = false; break; }
+                if (!symmetric) continue;
+
+                var inner = lane.Where(h => h.A - lo >= 0.10 * span && hi - h.A >= 0.10 * span).ToList();
+                if (inner.Count < 2) continue;
+                groupLo = Math.Min(groupLo, inner.Min(h => h.A - h.R));
+                groupHi = Math.Max(groupHi, inner.Max(h => h.A + h.R));
+            }
+            if (groupLo >= groupHi) return false;
+
+            double need = Math.Max(8.0, 2.0 * cutTol + 1.0) + (deltaTotal < 0 ? -deltaTotal * 0.5 : 0.0);
+            return LargestGap(marks, lo, groupLo, need, out leftCut) && LargestGap(marks, groupHi, hi, need, out rightCut);
+        }
+
+        private static bool LargestGap(List<double> marks, double from, double to, double need, out double cut)
+        {
+            cut = 0.0;
+            var pts = marks.Where(m => m > from && m < to).Append(from).Append(to).OrderBy(m => m).ToList();
+            double best = 0.0;
+            for (int i = 0; i + 1 < pts.Count; i++)
+            {
+                if (pts[i + 1] - pts[i] <= best) continue;
+                best = pts[i + 1] - pts[i];
+                cut = (pts[i] + pts[i + 1]) * 0.5;
+            }
+            return best >= need;
+        }
+
+        /// <summary>Đổi khẩu độ thanh uốn cong: hai chân kích thước là hai đầu một chuỗi cung nối nhau.</summary>
+        private static bool TryApplyBowSpanChange(
+            Database db, Transaction tr, Point3d p1, Point3d p2, Vector3d axis, double deltaTotal,
+            string targetHandle, Dimension targetDim, List<Entity> scope, HashSet<ObjectId> modifiedIds, List<ChangeSummaryEntry>? summary,
+            ConcentricBatchState? batchState)
+        {
+            const double joinTol = 0.06;
+            var perp = new Vector3d(-axis.Y, axis.X, 0);
+            double Ax(Point3d p) => p.GetAsVector().DotProduct(axis);
+            double Pq(Point3d p) => p.GetAsVector().DotProduct(perp);
+            Point3d At(double a, double q) => new Point3d(axis.X * a + perp.X * q, axis.Y * a + perp.Y * q, 0);
+            bool Same(Point3d a, Point3d b) => Math.Abs(a.X - b.X) <= joinTol && Math.Abs(a.Y - b.Y) <= joinTol;
+
+            if (Ax(p1) > Ax(p2)) (p1, p2) = (p2, p1);
+            double span = Ax(p2) - Ax(p1);
+            if (span < 80.0 || Math.Abs(Pq(p1) - Pq(p2)) > 0.5 || span + deltaTotal < 0.3 * span) return false;
+
+            var arcs = scope.OfType<Arc>().Where(a => !a.IsErased && a.Normal.Z > 0.99).ToList();
+            if (arcs.Count == 0) return false;
+
+            List<Arc>? Path(Point3d from, Point3d to)
+            {
+                var queue = new Queue<(Point3d At, List<Arc> Used)>();
+                queue.Enqueue((from, new List<Arc>()));
+                var seen = new HashSet<ObjectId>();
+                while (queue.Count > 0)
+                {
+                    var (at, used) = queue.Dequeue();
+                    foreach (var a in arcs)
+                    {
+                        if (seen.Contains(a.ObjectId)) continue;
+                        Point3d next;
+                        if (Same(a.StartPoint, at)) next = a.EndPoint;
+                        else if (Same(a.EndPoint, at)) next = a.StartPoint;
+                        else continue;
+                        seen.Add(a.ObjectId);
+                        var path = new List<Arc>(used) { a };
+                        if (Same(next, to)) return path;
+                        queue.Enqueue((next, path));
+                    }
+                }
+                return null;
+            }
+
+            var outer = Path(p1, p2);
+            if (outer == null) return false;
+            double depth = outer.Max(a => a.GeometricExtents is var e
+                ? new[] { e.MinPoint, e.MaxPoint, new Point3d(e.MinPoint.X, e.MaxPoint.Y, 0), new Point3d(e.MaxPoint.X, e.MinPoint.Y, 0) }
+                    .Max(c => Math.Abs(Pq(c) - Pq(p1))) : 0.0);
+            // Đầu bán nguyệt (rãnh, đầu bo) không phải thanh uốn: đổi bề rộng là đổi bán kính
+            if (depth < 0.02 * span || depth > 0.45 * span) return false;
+
+            // Mặt cắt đầu thanh: đoạn thẳng nối đầu cung ngoài với đầu cung trong
+            var faces1 = scope.OfType<Line>().Where(l => !l.IsErased && l.Length <= 0.2 * span && (Same(l.StartPoint, p1) || Same(l.EndPoint, p1))).ToList();
+            var faces2 = scope.OfType<Line>().Where(l => !l.IsErased && l.Length <= 0.2 * span && (Same(l.StartPoint, p2) || Same(l.EndPoint, p2))).ToList();
+            List<Arc>? innerPath = null;
+            Point3d q1 = p1, q2 = p2;
+            foreach (var l1 in faces1)
+            {
+                foreach (var l2 in faces2)
+                {
+                    var c1 = Same(l1.StartPoint, p1) ? l1.EndPoint : l1.StartPoint;
+                    var c2 = Same(l2.StartPoint, p2) ? l2.EndPoint : l2.StartPoint;
+                    innerPath = Path(c1, c2);
+                    if (innerPath != null) { q1 = c1; q2 = c2; break; }
+                }
+                if (innerPath != null) break;
+            }
+
+            double s = deltaTotal * 0.5;
+            double cx = (Ax(p1) + Ax(p2)) * 0.5;
+            double half = span * 0.5;
+            Point3d Scale(Point3d p, double h) => At(cx + (Ax(p) - cx) * (h + s) / h, Pq(p));
+
+            var ends = new List<(Point3d Old, Point3d New)>();
+            Point3d MapEnd(Point3d p, double h)
+            {
+                foreach (var (o, n) in ends) if (Same(o, p)) return n;
+                var np = Scale(p, h);
+                ends.Add((p, np));
+                return np;
+            }
+
+            static bool Circle3(Point3d a, Point3d b, Point3d c, out Point3d cen, out double r)
+            {
+                cen = Point3d.Origin; r = 0.0;
+                double d = 2.0 * (a.X * (b.Y - c.Y) + b.X * (c.Y - a.Y) + c.X * (a.Y - b.Y));
+                if (Math.Abs(d) < 1e-6) return false;
+                double a2 = a.X * a.X + a.Y * a.Y, b2 = b.X * b.X + b.Y * b.Y, c2 = c.X * c.X + c.Y * c.Y;
+                cen = new Point3d((a2 * (b.Y - c.Y) + b2 * (c.Y - a.Y) + c2 * (a.Y - b.Y)) / d,
+                                  (a2 * (c.X - b.X) + b2 * (a.X - c.X) + c2 * (b.X - a.X)) / d, 0);
+                r = cen.DistanceTo(new Point3d(a.X, a.Y, 0));
+                return r > 1e-2 && r < 1e7;
+            }
+
+            var olds = new List<(Arc Arc, Point3d C, double R, Point3d S, Point3d E, double H)>();
+            foreach (var a in outer) olds.Add((a, a.Center, a.Radius, a.StartPoint, a.EndPoint, half));
+            double innerHalf = innerPath != null ? (Ax(q2) - Ax(q1)) * 0.5 : half;
+            if (innerPath != null)
+                foreach (var a in innerPath) olds.Add((a, a.Center, a.Radius, a.StartPoint, a.EndPoint, innerHalf));
+
+            // Tính trước toàn bộ cung mới; không tính được một cung nào thì không đổi gì
+            var news = new Dictionary<ObjectId, (Point3d C, double R)>();
+            // Thanh uốn một bán kính (các đoạn cung lệch nhau <= 2%): tính lại đúng MỘT cung tròn qua hai đầu mới và đáy cung,
+            // R = (khẩu độ²/4 + sâu²) / (2·sâu) — số xưởng dùng để uốn. Cung trong đồng tâm, giữ bề dày.
+            bool unified = false;
+            double rMax = outer.Max(a => a.Radius), rMin = outer.Min(a => a.Radius);
+            var mainOut = outer.OrderByDescending(a => a.Length).First();
+            Arc? mainIn = innerPath?.OrderByDescending(a => a.Length).FirstOrDefault(a => a.Center.DistanceTo(mainOut.Center) <= 0.3);
+            if (rMax - rMin <= 0.02 * rMax && Math.Abs(Ax(mainOut.Center) - cx) <= 0.02 * span && (innerPath == null || mainIn != null))
+            {
+                double q0 = Pq(p1);
+                double bottom = q0;
+                foreach (var a in outer)
+                {
+                    foreach (double t in new[] { 0.0, 0.25, 0.5, 0.75, 1.0 })
+                    {
+                        double q = Pq(a.GetPointAtDist(Math.Clamp(a.Length * t, 0.0, a.Length)));
+                        if (Math.Abs(q - q0) > Math.Abs(bottom - q0)) bottom = q;
+                    }
+                }
+                double sag = Math.Abs(bottom - q0);
+                double hNew = half + s;
+                if (sag > 1e-3 && hNew > sag)
+                {
+                    double rNew = (hNew * hNew + sag * sag) / (2.0 * sag);
+                    double dirB = Math.Sign(bottom - q0);
+                    var cNew = At(cx, bottom - dirB * rNew);
+                    double wall = mainIn != null ? mainOut.Radius - mainIn.Radius : 0.0;
+                    // Điểm nối giữa các đoạn cung: giữ tỉ lệ vị trí, đặt lên cung mới (cùng phía đáy)
+                    Point3d OnCircle(double a, double r)
+                    {
+                        double dx = a - cx;
+                        return At(a, Pq(cNew) + dirB * Math.Sqrt(Math.Max(0.0, r * r - dx * dx)));
+                    }
+                    foreach (var o in olds.Take(outer.Count))
+                    {
+                        foreach (var e in new[] { o.S, o.E })
+                            if (!ends.Any(x => Same(x.Old, e))) ends.Add((e, OnCircle(Ax(Scale(e, half)), rNew)));
+                        news[o.Arc.ObjectId] = (cNew, rNew);
+                    }
+                    foreach (var o in olds.Skip(outer.Count))
+                    {
+                        double ri = rNew - wall;
+                        foreach (var e in new[] { o.S, o.E })
+                        {
+                            if (ends.Any(x => Same(x.Old, e))) continue;
+                            if (Same(e, q1) || Same(e, q2))
+                            {
+                                double dq = Pq(e) - Pq(cNew);
+                                double dx = Math.Sqrt(Math.Max(0.0, ri * ri - dq * dq));
+                                ends.Add((e, At(cx + Math.Sign(Ax(e) - cx) * dx, Pq(e))));
+                            }
+                            else ends.Add((e, OnCircle(Ax(Scale(e, innerHalf)), ri)));
+                        }
+                        news[o.Arc.ObjectId] = (cNew, ri);
+                    }
+                    unified = true;
+                }
+            }
+
+            foreach (var o in unified ? new List<(Arc Arc, Point3d C, double R, Point3d S, Point3d E, double H)>() : olds.Take(outer.Count).ToList())
+            {
+                var m = Scale(o.Arc.GetPointAtDist(o.Arc.Length * 0.5), o.H);
+                if (!Circle3(MapEnd(o.S, o.H), m, MapEnd(o.E, o.H), out var nc, out double nr)) return false;
+                news[o.Arc.ObjectId] = (nc, nr);
+            }
+            var innerOlds = unified ? new List<(Arc Arc, Point3d C, double R, Point3d S, Point3d E, double H)>() : olds.Skip(outer.Count).ToList();
+            // Cung trong đồng tâm với cung ngoài: giữ đúng bề dày thanh
+            foreach (var o in innerOlds)
+            {
+                var mate = olds.Take(outer.Count)
+                    .Where(u => u.C.DistanceTo(o.C) <= 0.3 && Math.Sign(Ax(u.S) + Ax(u.E) - 2 * cx) == Math.Sign(Ax(o.S) + Ax(o.E) - 2 * cx))
+                    .Select(u => u.Arc).FirstOrDefault();
+                if (mate == null) continue;
+                var om = olds.First(u => u.Arc.ObjectId == mate.ObjectId);
+                var (nc, nrOut) = news[mate.ObjectId];
+                double nr = nrOut + (o.R - om.R);
+                if (nr <= 1.0) return false;
+                foreach (var e in new[] { o.S, o.E })
+                {
+                    if (ends.Any(x => Same(x.Old, e))) continue;
+                    var guess = Scale(e, o.H);
+                    if (Same(e, q1) || Same(e, q2))
+                    {
+                        double dq = Pq(e) - Pq(nc);
+                        if (Math.Abs(dq) >= nr) return false;
+                        double side = Math.Sign(Ax(guess) - Ax(nc));
+                        ends.Add((e, At(Ax(nc) + side * Math.Sqrt(nr * nr - dq * dq), Pq(e))));
+                    }
+                    else
+                    {
+                        ends.Add((e, nc + (guess - nc).GetNormal() * nr));
+                    }
+                }
+                news[o.Arc.ObjectId] = (nc, nr);
+            }
+            foreach (var o in innerOlds)
+            {
+                if (news.ContainsKey(o.Arc.ObjectId)) continue;
+                var m = Scale(o.Arc.GetPointAtDist(o.Arc.Length * 0.5), o.H);
+                if (!Circle3(MapEnd(o.S, o.H), m, MapEnd(o.E, o.H), out var nc, out double nr)) return false;
+                news[o.Arc.ObjectId] = (nc, nr);
+            }
+
+            Point3d EndOf(Point3d p) => ends.First(x => Same(x.Old, p)).New;
+            foreach (var o in olds)
+            {
+                var (nc, nr) = news[o.Arc.ObjectId];
+                var ns = EndOf(o.S);
+                var ne = EndOf(o.E);
+                if (!o.Arc.IsWriteEnabled) o.Arc.UpgradeOpen();
+                o.Arc.Center = new Point3d(nc.X, nc.Y, o.C.Z);
+                o.Arc.Radius = nr;
+                o.Arc.StartAngle = Math.Atan2(ns.Y - nc.Y, ns.X - nc.X);
+                o.Arc.EndAngle = Math.Atan2(ne.Y - nc.Y, ne.X - nc.X);
+                o.Arc.RecordGraphicsModified(true);
+                modifiedIds.Add(o.Arc.ObjectId);
+            }
+            // Kích thước bám vào thanh uốn: chân ở đầu cung theo đầu cung, chân nằm trên cung theo cung mới, R theo cung mới
+            Point3d MapFoot(Point3d p)
+            {
+                foreach (var (o, n) in ends) if (Same(o, p)) return new Point3d(n.X, n.Y, p.Z);
+                foreach (var o in olds)
+                {
+                    var flat = new Point3d(p.X, p.Y, o.C.Z);
+                    if (Math.Abs(flat.DistanceTo(o.C) - o.R) > 0.3) continue;
+                    double a = Ax(p), a0 = Math.Min(Ax(o.S), Ax(o.E)) - 0.5, a1 = Math.Max(Ax(o.S), Ax(o.E)) + 0.5;
+                    if (a < a0 || a > a1) continue;
+                    var (nc, nr) = news[o.Arc.ObjectId];
+                    var g = Scale(p, o.H);
+                    var r = nc + (g - new Point3d(nc.X, nc.Y, 0)).GetNormal() * nr;
+                    return new Point3d(r.X, r.Y, p.Z);
+                }
+                return p;
+            }
+            // Nét nối vào thanh uốn: mặt cắt đầu, nét dóng tiếp tuyến đo góc (một đầu ở mép, đầu kia nằm trên cung)
+            foreach (var l in scope.OfType<Line>())
+            {
+                if (l.IsErased || !ends.Any(x => Same(x.Old, l.StartPoint) || Same(x.Old, l.EndPoint))) continue;
+                Point3d ns = MapFoot(l.StartPoint), ne = MapFoot(l.EndPoint);
+                if (!l.IsWriteEnabled) l.UpgradeOpen();
+                l.StartPoint = ns;
+                l.EndPoint = ne;
+                l.RecordGraphicsModified(true);
+                modifiedIds.Add(l.ObjectId);
+            }
+
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var msp = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId id in msp)
+            {
+                if (id.IsErased || tr.GetObject(id, OpenMode.ForRead) is not Dimension dim) continue;
+                bool hit = false;
+                if (dim is LineAngularDimension2 la)
+                {
+                    var o4 = new[] { la.XLine1Start, la.XLine1End, la.XLine2Start, la.XLine2End };
+                    var n4 = o4.Select(MapFoot).ToArray();
+                    if (Enumerable.Range(0, 4).All(i => n4[i].DistanceTo(o4[i]) <= 1e-6)) continue;
+                    la.UpgradeOpen();
+                    la.XLine1Start = n4[0];
+                    la.XLine1End = n4[1];
+                    la.XLine2Start = n4[2];
+                    la.XLine2End = n4[3];
+                    la.ArcPoint += n4[0] - o4[0];
+                    hit = true;
+                }
+                if (dim is RadialDimension rad)
+                {
+                    foreach (var o in olds)
+                    {
+                        if (new Point3d(rad.Center.X, rad.Center.Y, o.C.Z).DistanceTo(o.C) > 0.3 ||
+                            Math.Abs(rad.Center.DistanceTo(rad.ChordPoint) - o.R) > 0.1) continue;
+                        double a = Ax(rad.ChordPoint);
+                        if (a < Math.Min(Ax(o.S), Ax(o.E)) - 1.0 || a > Math.Max(Ax(o.S), Ax(o.E)) + 1.0) continue;
+                        var (nc, nr) = news[o.Arc.ObjectId];
+                        var dir = (rad.ChordPoint - rad.Center).GetNormal();
+                        rad.UpgradeOpen();
+                        rad.Center = new Point3d(nc.X, nc.Y, rad.Center.Z);
+                        rad.ChordPoint = rad.Center + dir * nr;
+                        hit = true;
+                        break;
+                    }
+                }
+                else if (dim is RotatedDimension or AlignedDimension)
+                {
+                    Point3d x1 = dim is RotatedDimension r1 ? r1.XLine1Point : ((AlignedDimension)dim).XLine1Point;
+                    Point3d x2 = dim is RotatedDimension r2 ? r2.XLine2Point : ((AlignedDimension)dim).XLine2Point;
+                    Point3d n1 = MapFoot(x1), n2 = MapFoot(x2);
+                    if (n1.DistanceTo(x1) <= 1e-6 && n2.DistanceTo(x2) <= 1e-6) continue;
+                    dim.UpgradeOpen();
+                    if (dim is RotatedDimension rd)
+                    {
+                        rd.XLine1Point = n1;
+                        rd.XLine2Point = n2;
+                    }
+                    else if (dim is AlignedDimension ad)
+                    {
+                        // Bề dày thanh: chân thứ hai vuông góc với cung tại chân thứ nhất
+                        var hitOut = olds.Where(o => Math.Abs(new Point3d(x1.X, x1.Y, o.C.Z).DistanceTo(o.C) - o.R) <= 0.3).ToList();
+                        var hitIn = olds.Where(o => Math.Abs(new Point3d(x2.X, x2.Y, o.C.Z).DistanceTo(o.C) - o.R) <= 0.3).ToList();
+                        var pair = hitOut.SelectMany(u => hitIn.Where(v => v.Arc.ObjectId != u.Arc.ObjectId && v.C.DistanceTo(u.C) <= 0.3)).FirstOrDefault();
+                        if (pair.Arc != null)
+                        {
+                            var (nc, nr) = news[pair.Arc.ObjectId];
+                            var cc = new Point3d(nc.X, nc.Y, n1.Z);
+                            n2 = cc + (n1 - cc).GetNormal() * nr;
+                        }
+                        var shift = ((n1 - x1) + (n2 - x2)) * 0.5;
+                        ad.XLine1Point = n1;
+                        ad.XLine2Point = n2;
+                        ad.DimLinePoint += shift;
+                    }
+                    hit = true;
+                }
+                if (!hit) continue;
+                dim.RecordGraphicsModified(true);
+                dim.RecomputeDimensionBlock(true);
+                modifiedIds.Add(id);
+                batchState?.SolverPlacedDims.Add(id);   // đã đặt đúng lên cung mới: bước neo lại theo điểm bắt cũ không được động vào
+            }
+
+            summary?.Add(new ChangeSummaryEntry
+            {
+                EntityHandle = targetHandle,
+                EntityType = targetDim.GetType().Name,
+                ChangeType = "Bow Span Change",
+                BeforeValue = $"{span:F2}mm",
+                AfterValue = $"{span + deltaTotal:F2}mm ({olds.Count} arcs)"
+            });
+            return true;
+        }
+
+        private static IEnumerable<Point3d> CurveEnds(Entity ent)
+        {
+            if (ent is Polyline pl)
+            {
+                for (int i = 0; i < pl.NumberOfVertices; i++) yield return pl.GetPoint3dAt(i);
+            }
+            else if (ent is Line ln)
+            {
+                yield return ln.StartPoint;
+                yield return ln.EndPoint;
+            }
+            else if (ent is Arc ar)
+            {
+                yield return ar.StartPoint;
+                yield return ar.EndPoint;
+            }
+        }
+
         private static bool TryResolveDualBaySymmetricCut(
             List<Entity> linearScopeEntities,
             Vector3d axis,
@@ -1408,6 +1915,22 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     matchedCurR = cv.WorldRadius;
                 }
             }
+            // Kích thước đã được neo lại sau lệnh trước (988 -> 790 kéo cả vành, 1038 thành 840): số đo hiện tại khớp bán kính
+            // HIỆN TẠI của một vòng, không khớp bán kính gốc -> đúng vòng đó, dùng bán kính gốc của nó để biết vòng trong/ngoài.
+            if (bestOrigDiff > 1.0 && batchState != null && batchState.DeformedCenters.Contains(centerKey))
+            {
+                double bestCur = 1.0;
+                foreach (var cv in allCurves)
+                {
+                    if (cv.WorldCenter.DistanceTo(centerPt) > 15.0) continue;
+                    double cd = Math.Abs(cv.WorldRadius - expectedOrigR);
+                    if (cd >= bestCur) continue;
+                    bestCur = cd;
+                    matchedCurR = cv.WorldRadius;
+                    bestOrigDiff = 0.0;
+                    expectedOrigR = cv.InitialWorldRadius;
+                }
+            }
             if (innerRingR == double.MaxValue) innerRingR = Math.Max(50.0, expectedOrigR - 30.0);
             if (outerRingR < innerRingR) outerRingR = Math.Max(innerRingR, expectedOrigR);
             if (minInitialR == double.MaxValue) minInitialR = innerRingR;
@@ -1499,6 +2022,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             double maxRadialEffect = outerRingR + 28.0;
 
             double newInnerR = Math.Max(30.0, innerRingR + deltaR);
+            var ringJoints = RingJointSnapshot.Capture(scopeEntities, centerPt, innerRingR, outerRingR);
 
             // Lỗ / chi tiết nhỏ nằm ở VÙNG GIỮA của đế tròn (lỗ bắt chân, lỗ bắt trụ cách tâm < 55% bán kính ngoài) gắn với
             // chi tiết lắp ở giữa, không gắn với mép: đổi đường kính đế thì chúng giữ nguyên vị trí. Lỗ sát mép vẫn theo mép.
@@ -2140,6 +2664,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     }
                 }
             }
+
+            ringJoints.Apply(deltaR, modifiedIds);
         }
 
         private static void ApplyProportionalRingBandShift(
@@ -2184,6 +2710,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 double LocalWeight(double r) => isFixedInnerAnchor
                     ? (r <= bInner + (1.0 / wScale) ? 0.0 : Math.Clamp((r - bInner) / bSpan, 0.0, 1.0))
                     : (r >= bRefOuter - (1.0 / wScale) ? 0.0 : Math.Clamp((bRefOuter - r) / bSpan, 0.0, 1.0));
+
+                // Mối ghép bậc ở đầu cung 1/4: mỗi đầu cung giữ khoảng cách tới trục, nét bậc đi theo đúng đầu cung của nó
+                var bandJoints = RingJointSnapshot.Capture(ents, cPt, bInner, Math.Max(bRefOuter, outerMaxR / wScale));
 
                 // Đoạn THẲNG nối tiếp cung (chân thẳng của tấm vòm, cánh thẳng của thanh la cong): không nằm trên vòng tròn nên
                 // không được dời theo hướng tâm từng đầu (chân bị nghiêng, dài 75 thành 74.908). Đoạn chạm đầu cung bị nong
@@ -2397,6 +2926,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                         }
                     }
                 }
+                bandJoints.Apply(r => lDelta * LocalWeight(r), modifiedIds);
             }
 
             ShiftList(scopeEntities, centerPt, 1.0, allowBlocks: true);

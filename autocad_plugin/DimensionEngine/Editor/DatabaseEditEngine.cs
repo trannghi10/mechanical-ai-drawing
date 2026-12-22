@@ -33,6 +33,9 @@ namespace AIDWGEditor.DimensionEngine.Editor
         [JsonPropertyName("nesting_grids")]
         public List<NestingGridOperation> NestingGrids { get; set; } = new();
 
+        [JsonPropertyName("bar_syncs")]
+        public List<BarSyncOperation> BarSyncs { get; set; } = new();
+
         [JsonPropertyName("text_updates")]
         public List<TextUpdateOperation> TextUpdates { get; set; } = new();
 
@@ -184,8 +187,21 @@ namespace AIDWGEditor.DimensionEngine.Editor
         [JsonPropertyName("neighbor_handles")]
         public List<string> NeighborHandles { get; set; } = new();
 
+        /// <summary>Cạnh của chi tiết khác tựa vào đầu nét đôi: tịnh tiến nguyên nét (không kéo xiên), nét dính ở đầu kia đi theo.</summary>
+        [JsonPropertyName("rigid_neighbors")]
+        public List<RigidNeighbor> RigidNeighbors { get; set; } = new();
+
         [JsonPropertyName("dim_handles")]
         public List<string> DimHandles { get; set; } = new();
+    }
+
+    public class RigidNeighbor
+    {
+        [JsonPropertyName("handle")]
+        public string Handle { get; set; } = string.Empty;
+
+        [JsonPropertyName("attached")]
+        public List<string> Attached { get; set; } = new();
     }
 
     /// <summary>Dời đúng một điểm nút (đầu mút / đỉnh polyline / chân kích thước trùng 'from') tới 'to' — vd đầu cạnh vát
@@ -361,6 +377,7 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 var rigidUnchangedDimIds = new HashSet<ObjectId>();
                 var tableCellOnlyIds = new HashSet<ObjectId>();
                 var initialDimMeasurements = new Dictionary<ObjectId, double>();
+                var initialDimFeet = new Dictionary<ObjectId, (Point3d A, Point3d B)>();
                 var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
                 var msp = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
@@ -369,6 +386,8 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     if (tr.GetObject(objId, OpenMode.ForRead) is Dimension initDim && !initDim.IsErased)
                     {
                         initialDimMeasurements[objId] = initDim.Measurement;
+                        if (EditCoordinateMapper.TryGetLinearFeet(initDim, out Point3d ifa, out Point3d ifb))
+                            initialDimFeet[objId] = (ifa, ifb);
                     }
                 }
                 // Bóng đánh số lần sửa CŨ (elip/tròn nhỏ + số 1-3 ký tự bên trong): chụp vị trí để giữ nguyên sau khi sửa
@@ -473,10 +492,41 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 var replicaSnaps = PartReplicaHelper.Capture(db, tr, request.PartReplicas);
 
                 // 0.5. Thực thi biến đổi hình học tổng quát theo phương Dimension gốc (UniversalDeformationSolver)
+                // Vết cắt / ranh giới vùng kéo tính trên hình GỐC; lệnh trước có thể đã dời cả vùng này (đổi 1038 -> 850 rồi mới
+                // đổi độ dày 25 -> 30): quy đổi theo vị trí hiện tại của hai chân kích thước.
+                var originalFeet = new Dictionary<string, (Point3d A, Point3d B)>(StringComparer.OrdinalIgnoreCase);
                 foreach (var uEdit in request.UniversalDimensionEdits)
                 {
+                    if (TryGetObjectId(db, uEdit.TargetDimHandle, out ObjectId fId) &&
+                        EditCoordinateMapper.TryGetLinearFeet(tr.GetObject(fId, OpenMode.ForRead) as Dimension, out Point3d fa, out Point3d fb))
+                        originalFeet[uEdit.TargetDimHandle] = (fa, fb);
+                }
+                var holeRows = EvenHoleRowHelper.Capture(db, tr, new HashSet<string>(
+                    request.UniversalDimensionEdits.Select(u => u.TargetDimHandle).Where(h => !string.IsNullOrEmpty(h)), StringComparer.OrdinalIgnoreCase));
+                foreach (var uEdit in request.UniversalDimensionEdits)
+                {
+                    if (originalFeet.TryGetValue(uEdit.TargetDimHandle, out var feet0) &&
+                        TryGetObjectId(db, uEdit.TargetDimHandle, out ObjectId curId) &&
+                        EditCoordinateMapper.TryGetLinearFeet(tr.GetObject(curId, OpenMode.ForRead) as Dimension, out Point3d curA, out Point3d curB))
+                        EditCoordinateMapper.RemapEditCoordinates(uEdit, feet0.A, feet0.B, curA, curB);
                     UniversalDeformationSolver.ApplyUniversalDimensionChange(
                         db, tr, uEdit, modifiedIds, result.ChangeSummary, concentricState);
+                    // Kích thước bộ giải vừa tự đặt chân (chân không có nét, cung uốn lại): điểm bắt CŨ không còn đúng, nhưng các
+                    // lệnh sau (nửa khung 481.5 dời cả mép đã đổi 25 -> 30) vẫn phải kéo nó theo -> bắt lại điểm neo tại chỗ mới.
+                    if (concentricState.SolverPlacedDims.Count > 0)
+                    {
+                        var placed = concentricState.SolverPlacedDims
+                            .Where(id => !id.IsErased)
+                            .Select(id => tr.GetObject(id, OpenMode.ForRead) as Dimension)
+                            .Where(d => d != null).Select(d => d!).ToList();
+                        var fresh = DimensionAnchorBinder.CaptureBindings(tr, placed, scopeEntities, 0.5, msp)
+                            .ToDictionary(b => b.DimensionId);
+                        foreach (var b in anchorBindings)
+                            if (fresh.TryGetValue(b.DimensionId, out var nb)) nb.OriginalMeasurement = b.OriginalMeasurement;
+                        anchorBindings.RemoveAll(b => fresh.ContainsKey(b.DimensionId));
+                        anchorBindings.AddRange(fresh.Values);
+                        foreach (var id in fresh.Keys) concentricState.SolverPlacedDims.Remove(id);
+                    }
                     if (anchorBindings.Count > 0)
                     {
                         DimensionAnchorBinder.RebindAndRecomputeDimensions(db, tr,
@@ -512,6 +562,7 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 }
 
                 // 0.75. Độ dày tấm thể hiện bằng nét đôi: đặt lại nét trong/ngoài cách đúng độ dày mới
+                var skinLineSnap = SnapshotSkinLines(db, tr, request.SkinOffsets);
                 foreach (var skOp in request.SkinOffsets)
                 {
                     try { ApplySkinOffsetOp(db, tr, skOp, modifiedIds, result.ChangeSummary); }
@@ -519,6 +570,11 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     {
                         result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua nét đôi {skOp.Handle}: {skEx.Message}]";
                     }
+                }
+                try { RejoinSkinCorners(db, tr, request.SkinOffsets, skinLineSnap, modifiedIds); }
+                catch (System.Exception rjEx)
+                {
+                    result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua nối góc nét đôi: {rjEx.Message}]";
                 }
 
                 // 0.8. Co giãn hình học bên trong BlockTableRecord (3D Isometric block & template chi tiết lồng trong nesting)
@@ -825,6 +881,20 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     }
                 }
 
+                // 1.6. Hàng lỗ chia đều: mọi tờ chia đều lại theo hai mép mới (trước khi chép sang bản sao)
+                try { EvenHoleRowHelper.Apply(tr, holeRows, modifiedIds, concentricState.SolverPlacedDims, result.ChangeSummary); }
+                catch (System.Exception hrEx)
+                {
+                    result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua chia đều hàng lỗ: {hrEx.Message}]";
+                }
+
+                // 1.65. Thanh ở hình lắp không ghi bề rộng / bước lỗ: đặt theo đúng thanh ở tờ chi tiết
+                try { BarSyncHelper.Apply(db, tr, request.BarSyncs, modifiedIds, result.ChangeSummary); }
+                catch (System.Exception bsEx)
+                {
+                    result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua đồng bộ thanh không ghi số: {bsEx.Message}]";
+                }
+
                 // 1.7. Bản sao cùng chi tiết ở tờ khác / trong block: đổi y hệt nét nguồn vừa sửa
                 try { PartReplicaHelper.Apply(db, tr, replicaSnaps, modifiedIds, result.ChangeSummary); }
                 catch (System.Exception repEx)
@@ -982,7 +1052,8 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     }
 
                     DimensionAnchorBinder.EnforceConcentricRingDimensions(
-                        db, tr, ringCenter, newOuterR, newInnerR, estDeltaR, sheetDimHandles, modifiedIds);
+                        db, tr, ringCenter, newOuterR, newInnerR, estDeltaR, sheetDimHandles, modifiedIds,
+                        initialDimFeet, origInnerR < double.MaxValue ? newInnerR - origInnerR : (double?)null);
                 }
 
                 // 2.6. Hỗ trợ RadialResizes trực tiếp nếu không đi qua UniversalDimensionEdits
@@ -1480,7 +1551,7 @@ namespace AIDWGEditor.DimensionEngine.Editor
 
                 // 3.7. Số mới có phần lẻ (3 -> 3.5) mà kiểu kích thước chỉ hiện số nguyên: AutoCAD làm tròn thành "4".
                 // Tăng số chữ số thập phân của riêng kích thước đã đổi cho tới khi hiện đúng số (tối đa 3 chữ số).
-                foreach (var modId in modifiedIds)
+                foreach (var modId in modifiedIds.Concat(initialDimMeasurements.Keys).Distinct().ToList())
                 {
                     try
                     {
@@ -1490,6 +1561,29 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         double mv = dDec.Measurement;
                         if (dDec is LineAngularDimension2 || dDec is Point3AngularDimension) continue;
                         int dec = dDec.Dimdec;
+                        // Phần dư hình học (tổng 549.034 vẽ lệch 0.034 -> mép 97.983): kích thước vốn ghi 87.5 phải ghi 98, không
+                        // ghi 97.983. Giữ đúng số chữ số thập phân mà kích thước này đang hiện khi phần lệch chỉ vài phần trăm mm.
+                        if (initialDimMeasurements.TryGetValue(modId, out double mOld))
+                        {
+                            double oldRound = Math.Round(mOld, Math.Clamp(dec, 0, 8));
+                            int kOld = 0;
+                            while (kOld < dec && Math.Abs(oldRound - Math.Round(oldRound, kOld)) > 1e-9) kOld++;
+                            double off = Math.Abs(mv - Math.Round(mv, kOld));
+                            // Số lẻ do chính người dùng yêu cầu (3 -> 3.02) thì phải hiện đủ
+                            bool asked = request.UniversalDimensionEdits.Any(u => Math.Abs(u.NewMeasurement - mv) <= 0.005 &&
+                                                                                   Math.Abs(u.NewMeasurement - Math.Round(u.NewMeasurement, kOld)) > 1e-6);
+                            // Người vẽ vốn bỏ phần dư của chính hình này (đo 988.071 ghi 988): số mới 800.071 cũng ghi 800
+                            double resOld = mOld - Math.Round(mOld, kOld), resNew = mv - Math.Round(mv, kOld);
+                            bool sameResidual = Math.Abs(resOld) > 0.005 && Math.Abs(resOld - resNew) <= 0.01;
+                            if (!asked && off > 0.005 && (off <= 0.025 || sameResidual))
+                            {
+                                if (kOld >= dec) continue;
+                                if (!dDec.IsWriteEnabled) dDec.UpgradeOpen();
+                                dDec.Dimdec = kOld;
+                                dDec.RecomputeDimensionBlock(true);
+                                continue;
+                            }
+                        }
                         // Sai số hình học vài phần nghìn (30.997 thay vì 31) KHÔNG phải số người dùng đặt: chỉ thêm chữ số
                         // thập phân khi số mới thật sự có phần lẻ (3 -> 3.5), dung sai 0.005mm
                         const double geomTol = 0.005;
@@ -1815,6 +1909,214 @@ namespace AIDWGEditor.DimensionEngine.Editor
             tr.AddNewlyCreatedDBObject(text, true);
         }
 
+        /// <summary>Tịnh tiến nguyên nét thẳng 'ln' khi một đầu của nó (đang ở 'from') phải tới 'to'; các nét dính ở đầu kia
+        /// của nó (attached) dời đầu mút/đỉnh trùng theo. Trả false nếu nét không có đầu nào ở 'from'.</summary>
+        private bool MoveRigidNeighbor(Database db, Transaction tr, ObjectId lineId, List<string> attached, Point3d from, Point3d to,
+                                       HashSet<ObjectId> modifiedIds)
+        {
+            const double tol = 0.06;
+            if (tr.GetObject(lineId, OpenMode.ForWrite) is not Line ln || ln.IsErased) return false;
+            bool atStart = ln.StartPoint.DistanceTo(from) <= tol;
+            if (!atStart && ln.EndPoint.DistanceTo(from) > tol) return false;
+            Vector3d dv = to - (atStart ? ln.StartPoint : ln.EndPoint);
+            if (dv.Length < 1e-7) return true;
+            Point3d farOld = atStart ? ln.EndPoint : ln.StartPoint;
+            ln.StartPoint += dv;
+            ln.EndPoint += dv;
+            ln.RecordGraphicsModified(true);
+            modifiedIds.Add(lineId);
+            foreach (string ah in attached ?? new List<string>())
+            {
+                if (!TryGetObjectId(db, ah, out ObjectId aId)) continue;
+                if (tr.GetObject(aId, OpenMode.ForWrite) is not Entity ae || ae.IsErased) continue;
+                bool ch = false;
+                if (ae is Line al)
+                {
+                    if (al.StartPoint.DistanceTo(farOld) <= tol) { al.StartPoint += dv; ch = true; }
+                    if (al.EndPoint.DistanceTo(farOld) <= tol) { al.EndPoint += dv; ch = true; }
+                }
+                else if (ae is Polyline ap)
+                {
+                    for (int i = 0; i < ap.NumberOfVertices; i++)
+                    {
+                        Point3d q = ap.GetPoint3dAt(i);
+                        if (q.DistanceTo(farOld) <= tol) { ap.SetPointAt(i, new Point2d(q.X + dv.X, q.Y + dv.Y)); ch = true; }
+                    }
+                }
+                else if (ae is Arc aa)
+                {
+                    // cung dính đầu: dời cả cung (giữ bán kính) chỉ khi đúng là đầu mút của cung
+                    if (aa.StartPoint.DistanceTo(farOld) <= tol || aa.EndPoint.DistanceTo(farOld) <= tol)
+                    { aa.TransformBy(Matrix3d.Displacement(dv)); ch = true; }
+                }
+                if (ch) { ae.RecordGraphicsModified(true); modifiedIds.Add(aId); }
+            }
+            return true;
+        }
+
+        /// <summary>Đầu mút cũ của các nét thẳng sắp được dời theo độ dày (để nối lại góc sau khi dời).</summary>
+        private Dictionary<string, (Point3d S, Point3d E)> SnapshotSkinLines(Database db, Transaction tr, List<SkinOffsetOperation> ops)
+        {
+            var snap = new Dictionary<string, (Point3d, Point3d)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var op in ops)
+            {
+                if (snap.ContainsKey(op.Handle) || !TryGetObjectId(db, op.Handle, out ObjectId id)) continue;
+                if (tr.GetObject(id, OpenMode.ForRead) is Line ln && !ln.IsErased) snap[op.Handle] = (ln.StartPoint, ln.EndPoint);
+            }
+            return snap;
+        }
+
+        /// <summary>
+        /// Mỗi nét đôi được dời riêng theo nét tham chiếu của nó, nên đầu mút lấy theo nét tham chiếu: ở góc (nhất là hình
+        /// chiếu trục đo, cạnh xiên) hai nét trong kề nhau không còn gặp nhau / chồng quá góc. Nối lại: hai nét đã dời từng
+        /// chung một đầu mút -> đặt cả hai về giao điểm hai đường mới; đầu nét đã dời từng nằm trên một nét thẳng KHÔNG dời
+        /// -> kéo dài/cắt tới nét đó. Nét nắp/vạch nối dính vào góc cũ đi theo góc mới.
+        /// </summary>
+        private void RejoinSkinCorners(Database db, Transaction tr, List<SkinOffsetOperation> ops,
+                                       Dictionary<string, (Point3d S, Point3d E)> snap, HashSet<ObjectId> modifiedIds)
+        {
+            if (snap.Count == 0) return;
+            const double tol = 0.06;
+            var lines = new Dictionary<string, Line>(StringComparer.OrdinalIgnoreCase);
+            var maxShift = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (var op in ops)
+            {
+                if (!snap.ContainsKey(op.Handle) || !TryGetObjectId(db, op.Handle, out ObjectId id)) continue;
+                if (tr.GetObject(id, OpenMode.ForWrite) is Line ln && !ln.IsErased)
+                {
+                    lines[op.Handle] = ln;
+                    maxShift[op.Handle] = Math.Max(op.Distance * 4.0 + 2.0, 3.0);
+                }
+            }
+            if (lines.Count == 0) return;
+            var nbIds = new List<ObjectId>();
+            var refSet = new HashSet<string>(ops.Select(o => o.RefHandle), StringComparer.OrdinalIgnoreCase);
+            foreach (var op in ops)
+                foreach (string nh in op.NeighborHandles ?? new List<string>())
+                    if (TryGetObjectId(db, nh, out ObjectId nId) && !nbIds.Contains(nId)) nbIds.Add(nId);
+            var rigidIds = new List<(ObjectId Id, List<string> Att)>();
+            foreach (var op in ops)
+                foreach (var rn in op.RigidNeighbors ?? new List<RigidNeighbor>())
+                    if (TryGetObjectId(db, rn.Handle, out ObjectId rId) && !rigidIds.Any(x => x.Id == rId))
+                    {
+                        rigidIds.Add((rId, rn.Attached ?? new List<string>()));
+                        nbIds.Remove(rId);
+                    }
+
+            Point3d? Intersect(Line a, Line b)
+            {
+                Vector3d da = a.EndPoint - a.StartPoint, db2 = b.EndPoint - b.StartPoint;
+                double den = da.X * db2.Y - da.Y * db2.X;
+                if (da.Length < 1e-9 || db2.Length < 1e-9) return null;
+                if (Math.Abs(den) / (da.Length * db2.Length) < Math.Sin(3.0 * Math.PI / 180.0)) return null;
+                Vector3d w = b.StartPoint - a.StartPoint;
+                double s = (w.X * db2.Y - w.Y * db2.X) / den;
+                return a.StartPoint + da * s;
+            }
+
+            void FollowNeighbors(Point3d from, Point3d to)
+            {
+                if (from.DistanceTo(to) < 1e-6) return;
+                foreach (var nId in nbIds)
+                {
+                    if (tr.GetObject(nId, OpenMode.ForWrite) is not Entity ne || ne.IsErased) continue;
+                    bool ch = false;
+                    if (ne is Line nl)
+                    {
+                        if (nl.StartPoint.DistanceTo(from) <= tol) { nl.StartPoint = to; ch = true; }
+                        if (nl.EndPoint.DistanceTo(from) <= tol) { nl.EndPoint = to; ch = true; }
+                    }
+                    else if (ne is Polyline npl)
+                    {
+                        for (int i = 0; i < npl.NumberOfVertices; i++)
+                            if (npl.GetPoint3dAt(i).DistanceTo(from) <= tol) { npl.SetPointAt(i, new Point2d(to.X, to.Y)); ch = true; }
+                    }
+                    if (ch) { ne.RecordGraphicsModified(true); modifiedIds.Add(nId); }
+                }
+                foreach (var (rId, att) in rigidIds)
+                    MoveRigidNeighbor(db, tr, rId, att, from, to, modifiedIds);
+            }
+
+            void SetEnd(Line ln, bool start, Point3d p)
+            {
+                Point3d cur = start ? ln.StartPoint : ln.EndPoint;
+                if (cur.DistanceTo(p) < 1e-6) return;
+                if (start) ln.StartPoint = p; else ln.EndPoint = p;
+                FollowNeighbors(cur, p);
+                modifiedIds.Add(ln.ObjectId);
+            }
+
+            // 1) Góc giữa hai nét đã dời
+            var keys = lines.Keys.ToList();
+            var joined = new HashSet<(string, bool)>();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                var (aS, aE) = snap[keys[i]];
+                for (int j = i + 1; j < keys.Count; j++)
+                {
+                    var (bS, bE) = snap[keys[j]];
+                    foreach (bool ea in new[] { true, false })
+                        foreach (bool eb in new[] { true, false })
+                        {
+                            Point3d pa = ea ? aS : aE, pb = eb ? bS : bE;
+                            if (pa.DistanceTo(pb) > tol) continue;
+                            Line la = lines[keys[i]], lb = lines[keys[j]];
+                            var x = Intersect(la, lb);
+                            if (x == null) continue;
+                            // góc mới phải gần góc CŨ (đầu mút lấy theo nét tham chiếu có thể lệch xa ở góc nhọn trục đo)
+                            if (x.Value.DistanceTo(pa) > maxShift[keys[i]] || x.Value.DistanceTo(pb) > maxShift[keys[j]]) continue;
+                            SetEnd(la, ea, x.Value);
+                            SetEnd(lb, eb, x.Value);
+                            joined.Add((keys[i], ea));
+                            joined.Add((keys[j], eb));
+                        }
+                }
+            }
+
+            // 2) Đầu nét đã dời từng tựa lên một nét thẳng không dời (cạnh bao, nét khác của khung) -> kéo/cắt tới nét đó
+            var ownerIds = new HashSet<ObjectId>();
+            foreach (var ln in lines.Values) ownerIds.Add(ln.OwnerId);
+            var nbSet = new HashSet<ObjectId>(nbIds);
+            foreach (var (rId, _) in rigidIds) nbSet.Add(rId);
+            foreach (var owner in ownerIds)
+            {
+                var btr = (BlockTableRecord)tr.GetObject(owner, OpenMode.ForRead);
+                var mine = lines.Where(kv => kv.Value.OwnerId == owner).ToList();
+                var ends = new List<(string H, bool Start, Point3d Old)>();
+                foreach (var kv in mine)
+                {
+                    if (!joined.Contains((kv.Key, true))) ends.Add((kv.Key, true, snap[kv.Key].S));
+                    if (!joined.Contains((kv.Key, false))) ends.Add((kv.Key, false, snap[kv.Key].E));
+                }
+                if (ends.Count == 0) continue;
+                var done = new HashSet<(string, bool)>();
+                foreach (ObjectId oid in btr)
+                {
+                    if (done.Count == ends.Count) break;
+                    if (nbSet.Contains(oid)) continue;
+                    if (tr.GetObject(oid, OpenMode.ForRead) is not Line other || other.IsErased) continue;
+                    string oh = other.Handle.ToString();
+                    if (lines.ContainsKey(oh) || refSet.Contains(oh)) continue;
+                    foreach (var (h, st, old) in ends)
+                    {
+                        if (done.Contains((h, st))) continue;
+                        Point3d cp;
+                        try { cp = other.GetClosestPointTo(old, false); } catch { continue; }
+                        if (cp.DistanceTo(old) > tol) continue;
+                        // chỉ khi đầu cũ nằm GIỮA nét kia hoặc ở đầu nét kia (nét kia không dời nên là chỗ tựa)
+                        var ln = lines[h];
+                        var x = Intersect(ln, other);
+                        if (x == null) continue;
+                        if (x.Value.DistanceTo(old) > maxShift[h]) continue;
+                        // giao điểm phải còn nằm trên đoạn nét kia (có dung sai)
+                        if (other.GetClosestPointTo(x.Value, false).DistanceTo(x.Value) > tol) continue;
+                        SetEnd(ln, st, x.Value);
+                        done.Add((h, st));
+                    }
+                }
+            }
+        }
+
         private void ApplySkinOffsetOp(
             Database db,
             Transaction tr,
@@ -1997,6 +2299,13 @@ namespace AIDWGEditor.DimensionEngine.Editor
                             break;
                     }
                     if (ch) { ne.RecordGraphicsModified(true); modifiedIds.Add(nId); }
+                }
+                // Cạnh chi tiết khác tựa vào đầu nét đôi: tịnh tiến nguyên nét theo đầu mút mới
+                foreach (var rn in op.RigidNeighbors ?? new List<RigidNeighbor>())
+                {
+                    if (closed || !TryGetObjectId(db, rn.Handle, out ObjectId rId)) continue;
+                    if (!MoveRigidNeighbor(db, tr, rId, rn.Attached, oS, nS, modifiedIds))
+                        MoveRigidNeighbor(db, tr, rId, rn.Attached, oE, nE, modifiedIds);
                 }
             }
 

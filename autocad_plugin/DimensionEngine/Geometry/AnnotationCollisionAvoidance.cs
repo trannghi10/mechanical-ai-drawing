@@ -650,6 +650,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 }
 
                 // Radial / Diametric / Angular: ưu tiên kéo dài dọc tia ra ngoài trước khi dịch ngang 8 hướng
+                // Bước né theo cỡ chữ: chữ cao 40 mm mà chỉ dịch 8-22 mm thì không bao giờ thoát khỏi chỗ chồng
+                double reach = Math.Clamp(textH / 12.0, 1.0, 6.0);
                 var radialCands = new List<(Point3d TextPt, Point3d DimLinePt, double Penalty)>();
                 if (dim is DiametricDimension dd)
                 {
@@ -658,8 +660,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     if (radVec.Length > 1e-4)
                     {
                         Vector3d radUnit = radVec.GetNormal();
-                        foreach (double dOut in new[] { 12.0, 22.0, 34.0, 48.0, 64.0 })
+                        foreach (double dBase in new[] { 12.0, 22.0, 34.0, 48.0, 64.0 })
                         {
+                            double dOut = dBase * reach;
                             radialCands.Add((item.CurPos + radUnit * dOut, item.CurPos + radUnit * dOut, dOut * 0.25));
                         }
                         foreach (double angDeg in new[] { 18.0, -18.0 })
@@ -668,14 +671,15 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                             Vector3d rotV = new Vector3d(
                                 radUnit.X * Math.Cos(rad) - radUnit.Y * Math.Sin(rad),
                                 radUnit.X * Math.Sin(rad) + radUnit.Y * Math.Cos(rad), 0);
-                            foreach (double dOut in new[] { 18.0, 32.0 })
+                            foreach (double dBase in new[] { 18.0, 32.0 })
                             {
+                                double dOut = dBase * reach;
                                 radialCands.Add((item.CurPos + rotV * dOut, item.CurPos + rotV * dOut, dOut * 0.45));
                             }
                         }
                     }
                 }
-                double[] rDists = new[] { 8.0, 14.0, 22.0 };
+                double[] rDists = new[] { 8.0 * reach, 14.0 * reach, 22.0 * reach };
                 Vector3d[] dirs = new[]
                 {
                     new Vector3d(1, 0, 0), new Vector3d(-1, 0, 0),

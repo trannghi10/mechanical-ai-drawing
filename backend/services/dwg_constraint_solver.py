@@ -827,6 +827,80 @@ def classify_modification_scope(
     }
 
 
+def _part_specs(rec: Dict[str, Any]) -> List[Tuple[Tuple[float, float], float]]:
+    """Quy cách chi tiết ghi trên tờ ("sắt tấm 3x25x481.5mm") mà chiều dài có kích thước thật trên chính tờ đó:
+    ((tiết diện a, b), dài)."""
+    vals = [float(d.get("measurement") or 0.0) for d in rec.get("dims") or [] if not d.get("is_circular")]
+    out: List[Tuple[Tuple[float, float], float]] = []
+    for t in rec.get("texts") or []:
+        for m in re.finditer(r"(?<![\d.])\d+(?:[.,]\d+)?(?:\s*[x×*]\s*\d+(?:[.,]\d+)?){2,3}(?![\d])", str(t.get("plain") or ""), re.I):
+            nums = [float(v.replace(",", ".")) for v in re.findall(r"\d+(?:[.,]\d+)?", m.group(0))]
+            ln, sec = nums[-1], tuple(sorted(nums[-3:-1]))
+            if ln >= 60.0 and ln > 3.0 * sec[1] and any(abs(v - ln) <= 0.3 for v in vals) and (sec, ln) not in out:
+                out.append((sec, ln))  # type: ignore[arg-type]
+    return out
+
+
+def _derive_fitted_part_rules(rules: List[Dict[str, Any]], ring_diams: List[Tuple[float, float]],
+                              sheet_records: List[Dict[str, Any]]) -> List[Tuple[float, float, str]]:
+    """Đổi đường kính vành thì các bộ phận lắp vừa trong / ngoài vành phải đổi theo, dù chúng nằm ở tờ khác và người dùng không
+    nêu: giằng 983 lọt trong vành 988; hai thanh nửa 481.5 tựa vào thanh dài cùng tiết diện 3x25 (988 = 2x481.5 + 25); vòng
+    nhôm 1067 ôm ngoài vành 1048."""
+    out: List[Tuple[float, float, str]] = []
+    if not ring_diams:
+        return out
+
+    def known(v: float) -> bool:
+        return any(abs(float(r["old"]) - v) <= 0.35 for r in rules) or any(abs(o - v) <= 0.35 for o, _n, _r in out)
+
+    has_ring = any(abs(2.0 * float(cr) - o) <= 4.0 for rec in sheet_records for _, _, cr, _ in rec.get("curves") or [] for o, _n in ring_diams)
+    if not has_ring:
+        return out
+    specs = [(rec, s) for rec in sheet_records for s in _part_specs(rec)]
+    # Thanh giằng bắc qua vành: ngắn hơn đường kính gần nhất vài mm
+    for rec, (_sec, ln) in specs:
+        if known(ln) or not any(k in str(rec.get("name_norm") or "") for k in ("giang", "thanh", "brace", "strut", "xuong", "nan")):
+            continue
+        near = [(o - ln, n - o) for o, n in ring_diams if 0.5 <= o - ln <= 20.0]
+        if near:
+            out.append((ln, ln + min(near)[1], "crossbar_full"))
+    # Hai thanh nửa tựa hai bên một thanh dài CÙNG TIẾT DIỆN: 2 x nửa + bề rộng thanh = thanh dài
+    moves = [(float(r["old"]), float(r["new"])) for r in rules] + [(o, n) for o, n, _r in out]
+    fulls = [(sec, ln, n - o) for _rec, (sec, ln) in specs for o, n in moves if abs(o - ln) <= 0.35 and abs(n - o) > 0.01]
+    for _rec, (sec, ln) in specs:
+        if known(ln):
+            continue
+        for f_sec, f_len, f_delta in fulls:
+            w = next((v for v in sorted(sec, reverse=True) if f_sec == sec and -0.5 <= f_len - 2.0 * ln - v <= 1.5), None)
+            if w is None:
+                continue
+            dw = next((float(r["new"]) - float(r["old"]) for r in rules
+                       if r.get("role") in ("thickness", "width") and abs(float(r["old"]) - w) <= 0.05), 0.0)
+            out.append((ln, ln + (f_delta - dw) * 0.5, "crossbar_half"))
+            break
+    # Vòng ôm ngoài: vành ngoài cùng nhìn thấy ở hình lắp (1048) rồi tới vòng trên tờ riêng cách nó không quá 20 mm đường kính
+    seen_out: List[Tuple[float, float]] = list(ring_diams)
+    for rec in sheet_records:
+        radii = [float(cr) for _, _, cr, _ in rec.get("curves") or [] if float(cr) >= 80.0]
+        for o, n in ring_diams:
+            if not any(abs(2.0 * r - o) <= 1.0 for r in radii):
+                continue
+            for r in radii:
+                if 1.5 <= 2.0 * r - o <= 60.0:
+                    seen_out.append((2.0 * r, 2.0 * r + n - o))
+    top, top_new = max(seen_out)
+    for rec in sheet_records:
+        radii = [float(cr) for _, _, cr, _ in rec.get("curves") or []]
+        if any(abs(2.0 * r - o) <= 1.0 for r in radii for o, _n in ring_diams):
+            continue
+        dias = sorted({round(float(d["measurement"]), 2) for d in rec.get("dims") or []
+                       if d.get("is_circular") and any(abs(2.0 * r - float(d["measurement"])) <= 1.0 for r in radii)})
+        for mv in dias:
+            if 0.5 < mv - top <= 20.0 and not known(mv):
+                out.append((mv, mv + top_new - top, "concentric_companion"))
+    return out
+
+
 def derive_coupled_dimension_rules(
     base_transitions: List[Dict[str, Any]],
     sheet_records: List[Dict[str, Any]],
@@ -941,6 +1015,24 @@ def derive_coupled_dimension_rules(
                     max_l = round(max(cand_lens), 2)
                     if id_old - 20.0 <= max_l < id_old - 0.5:
                         _add_rule(max_l, max_l + d_id, "crossbar_full")
+
+    # 4b) Vành vẽ dạng cung quạt chỉ ghi BÁN KÍNH (Vòng la R519 của vành D1038): đường kính nào của vành đổi thì bán kính
+    # tương ứng đổi theo, kể cả khi yêu cầu chỉ nêu đường kính ngoài hoặc không sửa độ dày.
+    ring_diams = [(float(r["old"]), float(r["new"])) for r in list(base_transitions) + list(derived_rules)
+                  if r.get("role") in ("diameter", "length", "outer_diameter", "concentric_companion", "inner_span")
+                  and float(r["old"]) >= 160.0]
+    for d_old, d_new in ring_diams:
+        r_old = d_old * 0.5
+        if any(
+            d.get("orientation") == "Radial" and abs(float(d["measurement"]) - r_old) <= 0.5
+            and any(abs(float(cr) - r_old) <= 0.5 for _, _, cr, _ in rec.get("curves", []))
+            for rec in sheet_records for d in rec.get("dims", [])
+        ):
+            _add_rule(r_old, d_new * 0.5, "outer_radius")
+
+    # 4c) Bộ phận lắp vào vành trên các tờ RIÊNG: thanh bắc qua vành, hai thanh nửa, vòng ôm ngoài
+    for old_v, new_v, role in _derive_fitted_part_rules(list(base_transitions) + list(derived_rules), ring_diams, sheet_records):
+        _add_rule(old_v, new_v, role)
 
     if height_tr and float(height_tr.get("old") or 0.0) >= 40.0:
         h_old, d_h = height_tr["old"], height_tr["delta"]

@@ -140,6 +140,15 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                             ? Math.Min(effSnapTol, Math.Max(0.15, anchor.ResidualOffset.Length * 0.45))
                             : effSnapTol;
                         var stAnchor = FindBestPointAnchor(tr, pt, stationaryGeom, stTol, stationaryBounds);
+                        // Khung tên là một block bao trùm cả tờ: chân gióng nào cũng "nằm trong" nó. Không được neo vào khung
+                        // chỉ vì nằm trong khung bao, nếu không chân đứng yên còn cạnh chi tiết đã dời đi (145 thành 155).
+                        // Chỉ nhường khi có cạnh chi tiết gióng ĐÚNG thẳng hàng ngay sát chân (hở vài mm), còn không thì giữ cách cũ.
+                        if (!anchor.IsBound && stAnchor.IsBound && stAnchor.Kind == AnchorTargetKind.BlockPosition && stAnchor.ResidualOffset.Length > stTol)
+                        {
+                            var edge = FindCollinearExtensionAnchor(tr, pt, axisVec, geomList, Math.Min(effExtDist, 4.0 * effSnapTol));
+                            if (edge.IsBound && edge.Kind == AnchorTargetKind.LineParam && Math.Abs(edge.ResidualOffset.DotProduct(axisVec)) <= 0.02)
+                                return edge;
+                        }
                         if (stAnchor.IsBound && (!anchor.IsBound || stAnchor.ResidualOffset.Length < anchor.ResidualOffset.Length * 0.5))
                             anchor = stAnchor;
                     }
@@ -1333,7 +1342,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             double newInnerRadius,
             double deltaRadius,
             IEnumerable<string> sheetDimHandles,
-            HashSet<ObjectId> modifiedIds)
+            HashSet<ObjectId> modifiedIds,
+            IDictionary<ObjectId, (Point3d A, Point3d B)>? originalFeet = null,
+            double? deltaInnerRadius = null)
         {
             double oldOuterRadius = newOuterRadius - deltaRadius;
             double oldInnerRadius = newInnerRadius - deltaRadius;
@@ -1354,6 +1365,39 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     double r1 = p1.DistanceTo(ringCenter);
                     double r2 = p2.DistanceTo(ringCenter);
                     bool isVertical = Math.Abs(p1.X - p2.X) < 2.0 && Math.Abs(p1.Y - p2.Y) > 10.0;
+
+                    // Biết vị trí GỐC của từng chân: chân đã theo nét (tâm lỗ, đầu cung) thì để yên, dời nữa là dời hai lần
+                    // (30.15 thành 18.24); chân còn kẹt chỗ cũ vì nằm trên phần kéo dài của cung (25 thành 119) thì dời nốt.
+                    if (originalFeet != null && originalFeet.TryGetValue(dimId, out var of0))
+                    {
+                        double mvTol = Math.Max(0.01, 0.1 * Math.Abs(deltaRadius));   // nhích vài phần trăm mm không phải là đã theo vành
+                        bool moved1 = p1.DistanceTo(of0.A) > mvTol, moved2 = p2.DistanceTo(of0.B) > mvTol;
+                        if (moved1 && moved2) alreadyRebound = true;
+                        else if (moved1 != moved2)
+                        {
+                            Point3d stuck = moved1 ? p2 : p1;
+                            double rs = stuck.DistanceTo(ringCenter);
+                            double oldIn = newInnerRadius - (deltaInnerRadius ?? deltaRadius);
+                            double? ds = Math.Abs(rs - oldOuterRadius) <= 0.6 ? deltaRadius
+                                : Math.Abs(rs - oldIn) <= 0.6 ? (deltaInnerRadius ?? deltaRadius) : (double?)null;
+                            if (ds.HasValue)
+                            {
+                                double sx = stuck.X - ringCenter.X, sy = stuck.Y - ringCenter.Y;
+                                double ro = rs + ds.Value;
+                                // đầu cung 1/4 cách trục một đoạn cố định: giữ đoạn đó, chỉ dời theo trục
+                                Point3d np;
+                                if (Math.Abs(sy) < 35.0) np = new Point3d(ringCenter.X + Math.Sign(sx) * Math.Sqrt(Math.Max(0.0, ro * ro - sy * sy)), stuck.Y, stuck.Z);
+                                else if (Math.Abs(sx) < 35.0) np = new Point3d(stuck.X, ringCenter.Y + Math.Sign(sy) * Math.Sqrt(Math.Max(0.0, ro * ro - sx * sx)), stuck.Z);
+                                else np = ringCenter + (stuck - ringCenter).GetNormal() * ro;
+                                SetLinearEndpoints(dim, moved1 ? p1 : np, moved1 ? np : p2, dimLinePt);
+                                dim.UsingDefaultTextPosition = true;
+                                dim.RecordGraphicsModified(true);
+                                dim.RecomputeDimensionBlock(true);
+                                modifiedIds.Add(dimId);
+                                continue;
+                            }
+                        }
+                    }
 
                     // TRƯỜNG HỢP A: Kích thước bán kính / chiều cao từ tâm lên đỉnh hoặc xuống đáy vành (435 -> 430)
                     if (isVertical)
@@ -1384,8 +1428,11 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     }
 
                     // TRƯỜNG HỢP B: Kích thước dây cung nối 2 lỗ bu-lông liền kề trên vành PCD (196,2 -> 161,9)
-                    bool onOldPcd = Math.Abs(r1 - oldPcdRadius) < 15.0 && Math.Abs(r2 - oldPcdRadius) < 15.0;
-                    bool onNewPcd = Math.Abs(r1 - newPcdRadius) < 15.0 && Math.Abs(r2 - newPcdRadius) < 15.0;
+                    // Chân nằm trên MÉP vành (cách vòng tâm lỗ nửa bề rộng vành) không phải dây cung 2 lỗ: "524" từ mép ngoài
+                    // xuống mối ghép bị kéo cả hai chân về vòng tâm lỗ thành 416.55 thay vì 430.
+                    double pcdTol = Math.Min(15.0, Math.Max(1.0, Math.Abs(newOuterRadius - newInnerRadius) * 0.25));
+                    bool onOldPcd = Math.Abs(r1 - oldPcdRadius) < pcdTol && Math.Abs(r2 - oldPcdRadius) < pcdTol;
+                    bool onNewPcd = Math.Abs(r1 - newPcdRadius) < pcdTol && Math.Abs(r2 - newPcdRadius) < pcdTol;
                     if (!updated && (onOldPcd || onNewPcd) && dim.Measurement > 40.0 && dim.Measurement < Math.Max(oldOuterRadius, newOuterRadius))
                     {
                         Vector3d rVec1 = p1 - ringCenter;
@@ -1438,7 +1485,12 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
                     // TRƯỜNG HỢP C2: Kích thước bao góc 1/4 hoặc chéo mép vành (524->434, 534->445, 514->425)
                     double dimValNow = dim.Measurement;
-                    bool isSpanNearRadius = !updated && !alreadyRebound && dimValNow >= Math.Max(120.0, oldInnerRadius * 0.7) && dimValNow <= oldOuterRadius * 1.35;
+                    // Chỉ xét kích thước nằm ngay tại vành này: kích thước ở tờ khác tình cờ cùng cao độ (468 của chân, cách
+                    // 30 m) không được dời theo.
+                    double ringReach = Math.Max(oldOuterRadius, newOuterRadius) * 1.6;
+                    bool atThisRing = Math.Abs(p1.X - ringCenter.X) <= ringReach && Math.Abs(p1.Y - ringCenter.Y) <= ringReach &&
+                                      Math.Abs(p2.X - ringCenter.X) <= ringReach && Math.Abs(p2.Y - ringCenter.Y) <= ringReach;
+                    bool isSpanNearRadius = !updated && !alreadyRebound && atThisRing && dimValNow >= Math.Max(120.0, oldInnerRadius * 0.7) && dimValNow <= oldOuterRadius * 1.35;
                     if (isSpanNearRadius)
                     {
                         Point3d ShiftRimPt(Point3d p, double rPt)

@@ -56,7 +56,9 @@ def _dims(path: Path) -> Dict[str, Dict[str, Any]]:
             txt_c = str(d.dxf.get("text", "") or "")
             ov_c = bool(txt_c and "<>" not in txt_c)
             out[str(d.dxf.handle).upper()] = {"measure": meas, "shown": _num(txt_c) if ov_c else None, "override": ov_c,
-                                              "dec": 4, "lfac": 1.0, "span": None, "circular": True}
+                                              "dec": 4, "lfac": 1.0, "span": None, "circular": True,
+                                              "dia": (d.dimtype & 7) == 3, "rad": (d.dimtype & 7) == 4,
+                                          "at": [round(float(d.dxf.defpoint[0]), 1), round(float(d.dxf.defpoint[1]), 1)]}
             continue
         if (d.dimtype & 7) not in (0, 1):  # chỉ kích thước thẳng / căn chỉnh
             continue
@@ -84,6 +86,7 @@ def _dims(path: Path) -> Dict[str, Dict[str, Any]]:
         except Exception:
             pass
         span = None  # (trục đo, đầu thấp, đầu cao) của kích thước thẳng theo phương ngang/đứng
+        line = None  # toạ độ đường kích thước: các đoạn nối tiếp trên cùng một đường là một chuỗi
         try:
             if (d.dimtype & 7) == 0:
                 ang = float(d.dxf.get("angle", 0.0) or 0.0) % 180.0
@@ -91,17 +94,20 @@ def _dims(path: Path) -> Dict[str, Dict[str, Any]]:
                 if ax is not None:
                     a2, a3 = float(d.dxf.defpoint2[ax]), float(d.dxf.defpoint3[ax])
                     span = [ax, round(min(a2, a3), 4), round(max(a2, a3), 4)]
+                    line = round(float(d.dxf.defpoint[1 - ax]), 2)
         except Exception:
             span = None
         out[str(d.dxf.handle).upper()] = {"measure": meas, "shown": shown, "override": bool(txt and "<>" not in txt),
-                                          "dec": dec, "lfac": lfac, "span": span}
+                                          "dec": dec, "lfac": lfac, "span": span, "line": line,
+                                          "at": [round(float(d.dxf.defpoint2[0]), 1), round(float(d.dxf.defpoint2[1]), 1)],
+                                          "dia": bool(re.search(r"%%c|[ØøΦφ⌀]|\\U\+00D8", txt, re.I))}
     return out
 
 
 def _cache_dims(path: Path, folder: Path, tag: str) -> Dict[str, Dict[str, Any]]:
     st = path.stat()
     key = f"{st.st_size}:{int(st.st_mtime)}"
-    cache = folder / f"review-dims-v6-{tag}.json"
+    cache = folder / f"review-dims-v10-{tag}.json"
     if cache.is_file():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))
@@ -115,6 +121,76 @@ def _cache_dims(path: Path, folder: Path, tag: str) -> Dict[str, Dict[str, Any]]
     except Exception:
         pass
     return dims
+
+
+def _chains(before: Dict[str, Dict[str, Any]], after: Dict[str, Dict[str, Any]], in_sheet: Any) -> List[Tuple[int, List[str]]]:
+    """Các chuỗi >= 3 đoạn kích thước nối tiếp nhau trên cùng một đường kích thước: (trục, handle theo thứ tự)."""
+    rows: Dict[Tuple[int, float], List[Tuple[float, float, str]]] = {}
+    for h, b in before.items():
+        sp = b.get("span")
+        if sp and b.get("line") is not None and sp[2] - sp[1] > 0.5 and (after.get(h) or {}).get("span") and in_sheet(b):
+            rows.setdefault((sp[0], round(b["line"], 1)), []).append((sp[1], sp[2], h))
+    chains: List[Tuple[int, List[str]]] = []
+    for (ax, _line), segs in rows.items():
+        segs.sort()
+        cur: List[Tuple[float, float, str]] = []
+        for s in segs:
+            if cur and abs(s[0] - cur[-1][1]) > 0.1:
+                if len(cur) >= 3:
+                    chains.append((ax, [c[2] for c in cur]))
+                cur = []
+            cur.append(s)
+        if len(cur) >= 3:
+            chains.append((ax, [c[2] for c in cur]))
+    return chains
+
+
+def _chain_totals(before: Dict[str, Dict[str, Any]], ax: int, hs: List[str], cands: Any) -> List[str]:
+    """Kích thước tổng của chuỗi: cùng trục, cùng hai đầu, nằm sát chuỗi."""
+    lo, hi = before[hs[0]]["span"][1], before[hs[-1]]["span"][2]
+    q = before[hs[0]]["at"][1 - ax]
+    out = []
+    for t in cands:
+        sp = (before.get(t) or {}).get("span")
+        if (t not in hs and sp and sp[0] == ax and abs(sp[1] - lo) <= 0.1 and abs(sp[2] - hi) <= 0.1
+                and abs(before[t]["at"][1 - ax] - q) <= 0.6 * (hi - lo)):
+            out.append(t)
+    return out
+
+
+def _broken_chains(before: Dict[str, Dict[str, Any]], after: Dict[str, Dict[str, Any]], changed: Dict[str, Tuple[float, float]],
+                   in_sheet: Any, pairs: Any = ()) -> List[Tuple[str, List[str]]]:
+    """Chuỗi đoạn nối tiếp (54|220|220|220|220|54 = 988) sau khi sửa phải còn nối tiếp, còn cùng hai đầu với tổng của nó,
+    các bước lỗ vốn bằng nhau phải vẫn bằng nhau, và tổng không được đổi NGƯỢC chiều với yêu cầu."""
+    out: List[Tuple[str, List[str]]] = []
+    big = [b - a for a, b in pairs if a >= 80.0 and abs(b - a) > 1.0]
+    small = sum(abs(b - a) for a, b in pairs if a < 80.0)
+    way = 1.0 if big and min(big) > 0 else (-1.0 if big and max(big) < 0 else 0.0)
+    for ax, hs in _chains(before, after, in_sheet):
+        lo, hi = before[hs[0]]["span"][1], before[hs[-1]]["span"][2]
+        lo2, hi2 = after[hs[0]]["span"][1], after[hs[-1]]["span"][2]
+        for t in _chain_totals(before, ax, hs, changed):
+            sp, sp2 = before[t]["span"], (after.get(t) or {}).get("span")
+            if not sp2:
+                continue
+            grew = changed[t][1] - changed[t][0]
+            if way and grew * way < -(small + 1.0) and not any(abs(changed[t][0] - a) <= 0.05 for a, _b in pairs):
+                # Đổi 988 thành 800 mà thanh ngắn 481.5 lại dài ra 606.5: kéo nhầm chiều dài bằng lệnh của chi tiết khác
+                out.append((f"Tổng {_fmt(round(changed[t][0], 2))} đổi thành {_fmt(round(changed[t][1], 2))}, ngược chiều với yêu cầu.", [t] + hs))
+                break
+            if abs((hi2 - lo2) - (sp2[2] - sp2[1])) > 0.1:
+                out.append((f"Tổng {_fmt(round(sp[2] - sp[1], 2))} đã thành {_fmt(round(sp2[2] - sp2[1], 2))} nhưng chuỗi {len(hs)} đoạn bên trong "
+                            f"vẫn cộng ra {_fmt(round(hi2 - lo2, 2))}.", hs))
+                break
+        inner = [before[h]["span"][2] - before[h]["span"][1] for h in hs[1:-1]]
+        if len(inner) >= 3 and max(inner) - min(inner) <= 0.12 and abs((hi2 - lo2) - (hi - lo)) > 0.1:
+            now = [after[h]["span"][2] - after[h]["span"][1] for h in hs[1:-1]]
+            # Người dùng đòi đổi riêng một bước lỗ (220 thành 221 ở khoảng thứ nhất): không đều là đúng ý
+            asked = any(abs(o - inner[0]) <= 0.05 and any(abs(v - w) <= 0.05 for v in now) for o, w in pairs)
+            if max(now) - min(now) > 0.12 and not asked:
+                out.append((f"Hàng lỗ chia đều {_fmt(round(inner[0], 2))} không còn đều sau khi sửa: "
+                            f"{' | '.join(_fmt(round(v, 2)) for v in now[:6])}.", hs[1:-1]))
+    return out
 
 
 def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
@@ -172,10 +248,20 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
                 return True
         return False
 
+    def shows(x: Dict[str, Any], v: float, value: float) -> bool:
+        """Kích thước ghi số `value`: số đo khớp, hoặc chữ ghi (vd "711±1" cho nét đo 711.3) có đúng số đó."""
+        if abs(v - value) <= 0.05:
+            return True
+        if abs(v - value) > max(1.0, 0.005 * abs(value)):
+            return False
+        txt = str(x.get("shown") or x.get("override") or "")
+        return any(abs(float(t) - value) <= 0.05 for t in re.findall(r"\d+(?:\.\d+)?", txt))
+
     notes: List[str] = []
     direct_groups: Dict[Tuple[float, float], set] = {}
     for old, new in pairs:
-        hits = [h for h, (o, n) in changed.items() if abs(o - old) <= 0.05 and abs(n - new) <= 0.05]
+        hits = [h for h, (o, n) in changed.items()
+                if shows(before[h], o, old) and shows(after[h], n, new)]
         direct_groups[(old, new)] = {str((info.get(h) or {}).get("group") or "") for h in hits} - {""}
         if not hits and not shown_on_drawing(old):
             # Số cũ không có trên bản vẽ: bộ lập kế hoạch đã báo bỏ qua cặp này — không phải lỗi sửa.
@@ -239,6 +325,33 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
                 "fix_request": f"đổi {_fmt(old)} thành {_fmt(new)} ở {(info[missed[0]].get('feature') or '').strip()}".strip(),
             })
 
+    # 2b) Vành đổi đường kính mà tờ vẽ cung chỉ ghi bán kính vẫn đứng yên (Ø1038 → Ø850 nhưng Vòng la vẫn R519)
+    lag: List[str] = []
+    try:
+        frames = [t["bbox"][:4] for t in storage.load_fresh_sheets(document_id) if len(t.get("bbox") or []) >= 4]
+    except Exception:
+        frames = []
+
+    def in_sheet(b: Dict[str, Any]) -> bool:
+        """Hình nháp / bản cũ vẽ ngoài mọi khung tờ không thuộc bộ bản vẽ, không đòi phải đổi."""
+        at = b.get("at")
+        return bool(at) and any(f[0] <= at[0] <= f[2] and f[1] <= at[1] <= f[3] for f in frames)
+
+    for o, n in changed.values():
+        if o < 160 or abs(n - o) < 1.0 or not any(abs(o - a) <= 0.05 and abs(n - b) <= 0.05 for a, b in pairs) and not any(
+                before[t].get("dia") and changed[t] == (o, n) for t in changed):
+            continue
+        for h, b in before.items():
+            if b.get("rad") and in_sheet(b) and h in after and h not in changed and h not in lag and abs(b["measure"] - o * 0.5) <= 0.05:
+                lag.append(h)
+    if lag:
+        issues.append({"kind": "sot", "text": f"Còn {len(lag)} bán kính của vành ({', '.join('R' + _fmt(before[h]['measure']) for h in lag[:3])}) "
+                       "chưa đổi theo đường kính đã đổi.", "handles": lag})
+
+    # 2c) Chuỗi kích thước không còn khớp: tổng đã 800 mà chuỗi lỗ vẫn cộng ra 988, hoặc hàng lỗ chia đều bị dồn vào một ô
+    for text, hs in _broken_chains(before, after, changed, in_sheet, pairs):
+        issues.append({"kind": "chuoi_lech", "text": text, "handles": hs})
+
     # 3) Số ghi không khớp hình
     def label_ok(x: Dict[str, Any]) -> bool:
         """Số ghi khớp số đo, theo đúng cách AutoCAD hiển thị (tỉ lệ DIMLFAC, làm tròn theo DIMDEC)."""
@@ -277,6 +390,11 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
         if sh is None:
             continue
         keep = max(allowed_dec, ndec(b["shown"]) if b.get("shown") is not None else 0)
+        # dây cung giữa hai lỗ trên vành co theo tỉ lệ của vành (239.5 → 189.41): số lẻ là đúng, không phải hình lệch
+        chord = o_val > 0 and any((before[t].get("dia") or before[t].get("rad")) and changed[t][0] >= 160 and
+                                  abs(n_val / o_val - changed[t][1] / changed[t][0]) <= 0.012 for t in changed)
+        if chord and abs(n_val - round(n_val)) > 0.005:
+            continue
         if ndec(sh) > keep and 1e-6 < abs(sh - round(sh, keep)) < 0.02:
             ragged.append(h)
     if ragged:
@@ -287,10 +405,16 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
     # 4) Đổi ở hình chiếu không có chỗ nào được yêu cầu
     if info and pairs:
         req_views = {str((info.get(h) or {}).get("view_id") or "") for h, (o, n) in changed.items()
-                     if any(abs(o - a) <= 0.05 and abs(n - b) <= 0.05 for a, b in pairs)}
+                     if any(shows(before[h], o, a) and shows(after[h], n, b) for a, b in pairs)}
         # Đổi kéo theo hợp lý = độ thay đổi ghép được từ các độ thay đổi được yêu cầu (vd tổng 14→16 = 2×0.5 + 1,
         # chân 9→8.5 = -0.5 khi giữ tổng). Chỉ báo những chỗ đổi mà không giải thích được.
         deltas = [round(b - a, 3) for a, b in pairs if abs(b - a) > 1e-6]
+        # Số ghi làm tròn (ghi 711, đo 711.3): lượng hình thực sự dời là 720 - 711.3 = 8.7, không phải 9.
+        for h, (o, n) in changed.items():
+            if any(abs(o - a) > 0.05 and shows(before[h], o, a) and shows(after[h], n, b) for a, b in pairs):
+                dv_real = round(n - o, 3)
+                if abs(dv_real) > 1e-6 and all(abs(dv_real - x) > 0.02 for x in deltas):
+                    deltas.append(dv_real)
         reach = {0.0}
         for dv in deltas:
             reach = {round(r + k * dv, 3) for r in reach for k in range(-3, 4)}
@@ -331,12 +455,70 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
                     return True
             return False
 
-        def explainable(h: str) -> bool:
+        # Đổi đường kính vành: bán kính đổi nửa độ, dây cung giữa các lỗ trên vành co theo đúng tỉ lệ của vành
+        dia = [(o, n) for t, (o, n) in changed.items() if before[t].get("dia") and o > 0
+               and any(abs((n - o) - r) <= 0.02 for r in reach if abs(r) > 1e-6)]
+        dia_ratio = [n / o for o, n in dia]
+        rad_ratio = [n / o for t, (o, n) in changed.items() if before[t].get("rad") and o >= 80]
+
+        def ring_consequence(h: str) -> bool:
+            o, n = changed[h]
+            # lỗ gần đầu cung: khoảng cách từ trục co theo tỉ lệ vành, đầu cung cách trục cố định <= 15 mm (35.15 - 5 = 30.15)
+            if 0 < o <= 120 and any(abs((o + s) * k - s - n) <= 0.012 * (o + abs(s)) for k in rad_ratio for s in (-15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0)):
+                return True
+            if not dia or o <= 0:
+                return False
+            return (min(dia_ratio) - 0.002 <= n / o <= max(dia_ratio) + 0.002
+                    or any(abs((n - o) - (dn - do) * 0.5) <= 0.05 for do, dn in dia))
+
+        same_change: Dict[Tuple[float, float], int] = {}
+        for o, n in changed.values():
+            same_change[(round(o, 1), round(n, 1))] = same_change.get((round(o, 1), round(n, 1)), 0) + 1
+
+        def even_pitch(h: str) -> bool:
+            """Hàng lỗ chia đều: tổng đổi 188 chia cho 4 bước lỗ, mỗi bước 220 -> 173."""
+            o, n = changed[h]
+            cnt = same_change[(round(o, 1), round(n, 1))]
+            return any(abs((n - o) * m - d) <= 0.05 for m in range(3, min(cnt, 40) + 1) for d in deltas)
+
+        try:
+            batch = json.loads((folder / "change-plans" / f"{rev.get('plan_id')}.json").read_text(encoding="utf-8")).get("autocad_edit_batch") or {}
+            margins = {str(h).upper() for h in batch.get("nesting_margin_dims") or []}
+        except Exception:
+            margins = set()
+        links = [(hs, _chain_totals(before, ax, hs, changed)) for ax, hs in _chains(before, after, lambda _b: True)]
+
+        def chain_remainder(h: str) -> bool:
+            """Đoạn nhận phần còn lại của chuỗi: tổng 481.5 -> 387.5, bước lỗ 220 -> 173, còn lại 207.5 -> 160.5."""
+            for hs, totals in links:
+                if h not in hs or not totals or not explainable(totals[0], False):
+                    continue
+                inner = [round(changed[s][1] - changed[s][0], 2) if s in changed else 0.0 for s in hs[1:-1]]
+                if (h in hs[1:-1] and max(inner) - min(inner) <= 0.02 and hs[0] not in changed and hs[-1] not in changed
+                        and abs(sum(inner) - (changed[totals[0]][1] - changed[totals[0]][0])) <= 0.05):
+                    return True  # 155 | 740 | 740 | 155: mép giữ nguyên, bước lỗ chia đều phần tổng dài thêm
+                if all(explainable(s, False) for s in hs if s != h and s in changed):
+                    left = sum(changed[s][1] - changed[s][0] for s in hs if s in changed)
+                    if abs(changed[totals[0]][1] - changed[totals[0]][0] - left) <= 0.05:
+                        return True
+            return False
+
+        def explainable(h: str, chain: bool = True) -> bool:
+            if h in margins or ring_consequence(h) or even_pitch(h) or (chain and chain_remainder(h)):
+                return True
             dv = round(changed[h][1] - changed[h][0], 3)
             return any(abs(dv - r) <= 0.02 for r in reach if abs(r) > 1e-6) or centred_half(h) or same_part_multiple(h)
 
+        # Cùng thay đổi (R298.5 → R314.9) đã xảy ra ở hình chiếu có số được yêu cầu: đó là hệ quả hình học, hình chiếu khác
+        # của cùng chi tiết phải đổi y như vậy.
+        synced = [changed[t] for t in changed if (info.get(t) or {}).get("view_id") in req_views]
+
+        def mirrors_requested_view(h: str) -> bool:
+            o, n = changed[h]
+            return any(abs(o - so) <= 0.05 and abs(n - sn) <= 0.05 for so, sn in synced)
+
         stray = [h for h in changed if (info.get(h) or {}).get("view_id") and info[h]["view_id"] not in req_views
-                 and not explainable(h)]
+                 and not explainable(h) and not mirrors_requested_view(h)]
         if stray:
             ex = ", ".join(f"{label(h)} {_fmt(changed[h][0])}→{_fmt(changed[h][1])}" for h in stray[:3])
             issues.append({"kind": "ngoai_y", "text": f"{len(stray)} kích thước ở hình chiếu khác cũng bị đổi: {ex}.",

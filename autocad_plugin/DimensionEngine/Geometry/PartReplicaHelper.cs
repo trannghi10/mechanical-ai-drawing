@@ -157,6 +157,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
                 // Dời đỉnh (toạ độ của bản sao): điểm cũ -> điểm mới
                 var moves = new List<(Point3d From, Point3d To)>();
+                var arcMoves = new List<(Point3d C0, double R0, ObjectId Id)>();
                 var allTargets = new List<ObjectId>();
                 var unchangedKeys = new List<Point3d>();
                 int replaced = 0;
@@ -182,6 +183,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     if (tr.GetObject(pr.Target, OpenMode.ForWrite) is not Entity te || te.IsErased) continue;
 
                     var tgtOldKeys = KeyPoints(tr, te);
+                    Point3d oldCenter = te is Arc oa ? oa.Center : te is Circle oc ? oc.Center : Point3d.Origin;
+                    double oldRadius = te is Arc or Circle ? Radius(te) : 0.0;
                     ownerId = te.OwnerId;
                     var img = (Entity)se.Clone();
                     img.TransformBy(snap.M);
@@ -201,6 +204,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     }
                     modifiedIds.Add(newId);
                     allTargets.Add(newId);
+                    if (oldRadius > 1e-6) arcMoves.Add((oldCenter, oldRadius, newId));
                     replaced++;
 
                     if (newKeys.Count == pr.SourceKeys.Count)
@@ -252,6 +256,34 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 else worlds.Add(Matrix3d.Identity);
 
                 int dimsMoved = 0;
+                // Kích thước bán kính ghi trên cung của bản sao: theo tâm và bán kính mới
+                if (arcMoves.Count > 0)
+                {
+                    foreach (ObjectId id in msp)
+                    {
+                        if (id.IsErased || modifiedIds.Contains(id) || tr.GetObject(id, OpenMode.ForRead) is not RadialDimension rad) continue;
+                        double r = rad.Center.DistanceTo(rad.ChordPoint);
+                        foreach (var w in worlds)
+                        {
+                            double sc = w.CoordinateSystem3d.Xaxis.Length;
+                            var m = arcMoves.FirstOrDefault(a => a.C0.TransformBy(w).DistanceTo(rad.Center) <= 0.05 && Math.Abs(a.R0 * sc - r) <= 0.05);
+                            if (m.Id.IsNull || tr.GetObject(m.Id, OpenMode.ForRead) is not Entity ne) continue;
+                            Point3d c1 = (ne is Arc na ? na.Center : ((Circle)ne).Center).TransformBy(w);
+                            double r1 = Radius(ne) * sc;
+                            var dir = (rad.ChordPoint - rad.Center).GetNormal();
+                            double before = rad.Measurement;
+                            rad.UpgradeOpen();
+                            rad.Center = c1;
+                            rad.ChordPoint = c1 + dir * r1;
+                            rad.RecomputeDimensionBlock(true);
+                            UpdateLiteralNumber(rad, before, rad.Measurement);
+                            rad.RecordGraphicsModified(true);
+                            modifiedIds.Add(id);
+                            dimsMoved++;
+                            break;
+                        }
+                    }
+                }
                 if (moves.Count > 0 && worlds.Count > 0)
                 {
                     if (mspDims == null)

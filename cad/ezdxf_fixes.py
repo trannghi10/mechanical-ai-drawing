@@ -20,7 +20,30 @@ def _measure_aligned_distance(dim) -> float:
     return math.hypot(float(p3[0]) - float(p2[0]), float(p3[1]) - float(p2[1]))
 
 
+def _decode_mtext_unicode() -> None:
+    """AutoCAD ghi "4x90°" trong khối chữ kích thước thành "4x90\\U+00B0"; ezdxf không giải mã nên bản xem trước hiện nguyên mã."""
+    try:
+        from ezdxf.entities.mtext import MText
+        from ezdxf.lldxf.encoding import decode_dxf_unicode, has_dxf_unicode
+    except Exception:
+        return
+    orig = MText.load_dxf_attribs
+    if getattr(orig, "_decodes_unicode", False):
+        return
+
+    def load_dxf_attribs(self, processor=None):
+        dxf = orig(self, processor)
+        text = getattr(self, "text", "")
+        if text and has_dxf_unicode(text):
+            self.text = decode_dxf_unicode(text)
+        return dxf
+
+    load_dxf_attribs._decodes_unicode = True
+    MText.load_dxf_attribs = load_dxf_attribs
+
+
 def apply() -> None:
+    _decode_mtext_unicode()
     if _dimmod is None:
         return
     tools = getattr(_dimmod, "MEASUREMENT_TOOLS", None)

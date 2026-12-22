@@ -191,15 +191,60 @@ def _similarity(p0: Pt, p1: Pt, q0: Pt, q1: Pt, mirror: bool) -> Optional[Tuple[
 
 
 def _close(m: Mat, s_item: _Item, t_item: _Item, tol: float) -> bool:
+    return _gap(m, s_item, t_item, tol) is not None
+
+
+def _gap(m: Mat, s_item: _Item, t_item: _Item, tol: float) -> Optional[float]:
+    """Độ lệch lớn nhất giữa ảnh nét nguồn và nét bản sao; None nếu vượt tol."""
+    worst = 0.0
     for p in s_item.samples():
-        if _dist_to_poly(_apply(m, p), t_item.pts) > tol:
-            return False
+        d = _dist_to_poly(_apply(m, p), t_item.pts)
+        if d > tol:
+            return None
+        worst = max(worst, d)
     # hai chiều: nét bản sao không được dài hơn ảnh nét nguồn (tránh khớp nét ngắn vào nét dài)
     img = [_apply(m, p) for p in s_item.pts]
     for q in t_item.samples():
-        if _dist_to_poly(q, img) > tol:
-            return False
-    return True
+        d = _dist_to_poly(q, img)
+        if d > tol:
+            return None
+        worst = max(worst, d)
+    return worst
+
+
+def _settle(src: List[_Item], pool: _Pool, used: Set[int], m: Mat, r: float, tol: float) -> Mat:
+    """Thanh dài 1790 có dung sai ghép 2.7 mm, lớn hơn bề dày tấm 1.5: nét trong của nguồn ghép được vào nét ngoài của bản sao, cả
+    hình lệch 1.5 mm. Trong các độ dời nhỏ khả dĩ, chọn độ dời làm nhiều nét trùng khít nhất."""
+    tight = min(tol, 0.05 * r)
+
+    def score(mm: Mat) -> float:
+        return sum(s.length for s, _ in _match_copy(src, pool, used, mm, r, tight))
+
+    def mid(pts: List[Pt]) -> Pt:
+        return sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+
+    shifts: List[Pt] = []
+    for s in sorted(src, key=lambda z: -z.length)[:6]:
+        c = _apply(m, mid(s.pts))
+        want = s.length * r
+        q0, q1 = _apply(m, (s.bbox[0], s.bbox[1])), _apply(m, (s.bbox[2], s.bbox[3]))
+        for j in pool.near(min(q0[0], q1[0]) - tol, min(q0[1], q1[1]) - tol, max(q0[0], q1[0]) + tol, max(q0[1], q1[1]) + tol):
+            t = pool.items[j]
+            if j in used or t.kind != s.kind or abs(t.length - want) > 0.1 * r or len(t.pts) != len(s.pts):
+                continue
+            k = mid(t.pts)
+            d = (k[0] - c[0], k[1] - c[1])
+            if 1e-3 < math.hypot(*d) <= tol and all(math.hypot(d[0] - e[0], d[1] - e[1]) > 0.01 for e in shifts):
+                shifts.append(d)
+    if not shifts:
+        return m
+    best, top = m, score(m)
+    for d in sorted(shifts, key=lambda z: math.hypot(*z))[:12]:
+        mm = (m[0], m[1], m[2] + d[0], m[3], m[4], m[5] + d[1])
+        v = score(mm)
+        if v > top + 1e-6:
+            best, top = mm, v
+    return best
 
 
 def _match_copy(src: List[_Item], pool: _Pool, used: Set[int], m: Mat, r: float, tol: float,
@@ -213,16 +258,19 @@ def _match_copy(src: List[_Item], pool: _Pool, used: Set[int], m: Mat, r: float,
         x1, y1 = max(p[0] for p in bx) + tol, max(p[1] for p in bx) + tol
         want = s.length * r
         ltol = max(2.0 * tol, 0.004 * want)
+        pick: Optional[Tuple[float, int]] = None
         for j in pool.near(x0, y0, x1, y1):
             if j in used or j in taken:
                 continue
             t = pool.items[j]
             if t.kind != s.kind or abs(t.length - want) > ltol:
                 continue
-            if _close(m, s, t, tol):
-                out.append((s, j))
-                taken.add(j)
-                break
+            g = _gap(m, s, t, tol)   # nhiều nét song song sát nhau: lấy nét gần nhất, không lấy nét gặp trước
+            if g is not None and (pick is None or (g, j) < pick):
+                pick = (g, j)
+        if pick is not None:
+            out.append((s, pick[1]))
+            taken.add(pick[1])
     return out
 
 
@@ -348,6 +396,7 @@ def find_replicas(src: List[_Item], pools: List[_Pool], used_by_pool: Dict[str, 
                             quick = _match_copy(src, pool, used, m, r, tol, limit=probe)
                             if len(quick) < min(4, len(probe)) - 1:
                                 continue
+                            m = _settle(src, pool, used, m, r, tol)
                             pairs = _match_copy(src, pool, used, m, r, tol)
                             cover = sum(s_.length for s_, _ in pairs) / max(total, 1e-9)
                             if cover < min_cover or len(pairs) < 4:
@@ -514,6 +563,76 @@ def _score_anchors(doc: Any, msp: Any, ops: List[Dict[str, Any]], pools: List[_P
                          for kk, kp in keys.items()]
 
 
+def _follow_direct_edit_spans(doc: Any, ops: List[Dict[str, Any]], ues: List[Dict[str, Any]],
+                              verified: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Bản sao nằm đúng trên một kích thước đang được sửa trực tiếp (hình chiếu bằng của khung 1790 cũng có kích thước
+    1790 được kéo): phần còn lại của hình chiếu đó do lệnh kéo dời theo vết cắt của hình nguồn. Nếu bản sao tự chọn phía
+    giữ cố định (theo điểm bám), hai nửa hình đổi lệch nhau (885 thành 895 | 875, cột 20 thành 30). Bản sao như vậy phải đổi
+    y hệt hình nguồn: bỏ điểm neo."""
+    spans: List[Tuple[int, float, float, float]] = []
+    # Tổng (549) đổi theo lệnh kéo đoạn trong (499) cũng là khoảng đang được sửa trực tiếp
+    changed = [str(u.get("target_dim_handle") or "").upper() for u in ues]
+    changed += [str(v.get("handle") or "").upper() for v in (verified or [])
+                if abs(float(v.get("expected_measurement") or 0.0) - float(v.get("before_measurement") or 0.0)) > 0.01]
+    for h in changed:
+        try:
+            dm = doc.entitydb.get(h)
+            if dm is None or dm.dxftype() != "DIMENSION" or (int(dm.dxf.get("dimtype", 0)) & 7) != 0:
+                continue
+            ang = float(dm.dxf.get("angle", 0.0) or 0.0) % 180.0
+            ax = 0 if min(ang, 180.0 - ang) <= 0.01 else (1 if abs(ang - 90.0) <= 0.01 else None)
+            if ax is None:
+                continue
+            a2, a3 = float(dm.dxf.defpoint2[ax]), float(dm.dxf.defpoint3[ax])
+            line_perp = float(dm.dxf.defpoint[1 - ax])
+            spans.append((ax, min(a2, a3), max(a2, a3), line_perp))
+        except Exception:
+            continue
+    if not spans:
+        return
+    for op in ops:
+        if not op.get("anchors") or op.get("owner") != "*MODEL_SPACE":
+            continue
+        bbs = []
+        for _, t in op.get("pairs") or []:
+            e = doc.entitydb.get(str(t).upper())
+            it = _make_item(e) if e is not None else None
+            if it is not None:
+                bbs.append(it.bbox)
+        if not bbs:
+            continue
+        bx = (min(b[0] for b in bbs), min(b[1] for b in bbs), max(b[2] for b in bbs), max(b[3] for b in bbs))
+        for ax, lo, hi, lp in spans:
+            ext = hi - lo
+            if ext <= 1e-6:
+                continue
+            tol = max(1.0, 0.002 * ext)
+            if abs(bx[ax] - lo) > tol or abs(bx[ax + 2] - hi) > tol:
+                continue
+            gap = max(bx[1 - ax] - lp, lp - bx[3 - ax], 0.0)
+            # Hình chiếu gióng thẳng (hai đầu trùng khít toạ độ) nằm xa hơn vẫn là cùng một vật
+            aligned = abs(bx[ax] - lo) <= 0.05 and abs(bx[ax + 2] - hi) <= 0.05
+            if gap <= max(50.0, (2.5 if aligned else 0.6) * ext):
+                op.pop("anchors", None)
+                logger.info("Replica follows source exactly (spans directly edited dim %.1f..%.1f)", lo, hi)
+                break
+
+
+def _keep_views_aligned(ops: List[Dict[str, Any]]) -> None:
+    """Tờ khác vẽ lại CẢ BỘ hình chiếu (đứng + bằng) của chi tiết với cùng một phép dời: đó là tờ chi tiết chép nguyên, không phải
+    hình lắp. Nếu mỗi hình tự chọn phía giữ cố định (vòng số thứ tự nằm cạnh cũng bị tính là chỗ bám), hai hình chiếu giãn về hai
+    phía khác nhau và không còn gióng thẳng đầu mút. Cả bộ phải đổi y hệt hình nguồn."""
+    for a in ops:
+        if a.get("owner") != "*MODEL_SPACE":
+            continue
+        gi = str(a.get("source_group") or "").split(".")[0]
+        kin = [b for b in ops if b.get("owner") == a["owner"] and str(b.get("source_group") or "").split(".")[0] == gi
+               and max(abs(x - y) for x, y in zip(a["matrix"], b["matrix"])) <= 0.05]
+        if len({b.get("source_group") for b in kin}) >= 2:
+            for b in kin:
+                b.pop("anchors", None)
+
+
 def _target_is_same_part(f: Dict[str, Any], s_sheet: Optional[int], ident: "_SheetIdentity", pools: List[_Pool], msp: Any) -> bool:
     """Bản sao chỉ được nhận khi nằm ở tờ của CÙNG chi tiết: cùng tờ với hình nguồn (hình chiếu / hình chi tiết phóng to),
     tờ cùng mã / tên chi tiết, hoặc tờ lắp ráp có nhắc mã chi tiết. Hình giống hệt ở tờ của chi tiết khác (vd mặt cắt la
@@ -542,7 +661,17 @@ def _target_is_same_part(f: Dict[str, Any], s_sheet: Optional[int], ident: "_She
             continue  # hình nháp / dán tạm ngoài mọi khung tờ: không thuộc bản vẽ, không sửa
         if ident.same_part(s_sheet, t_sheet):
             return True
+        # Tờ lắp ráp của cùng thành phẩm hay KHÔNG ghi mã chi tiết con (chân bàn 8.1.07933 vẽ trong tờ khung 8.1.07934).
+        # Hình đủ phức tạp mà khớp gần trọn thì chính là chi tiết đó; mặt cắt đơn giản vài nét thì không đủ căn cứ.
+        if _is_complex_match(f, tg) and ident.same_product(s_sheet, t_sheet):
+            return True
     return False
+
+
+def _is_complex_match(f: Dict[str, Any], tg: List[_Item]) -> bool:
+    lengths = {(it.kind, round(it.length, 0)) for it in tg if it.length > 1.0}
+    curved = sum(1 for it in tg if it.kind in ("ARC", "ELLIPSE", "SPLINE"))
+    return len(tg) >= 12 and len(lengths) >= 6 and curved >= 4 and float(f.get("cover") or 0.0) >= 0.8
 
 
 _CODE_RX = re.compile(r"(?<![\d.])(\d\.\d\.\d{5})(?:\.\d+)?")
@@ -601,6 +730,10 @@ class _SheetIdentity:
         own_src = {k[5:] for k in self.keys[src] if k.startswith("code:")}
         return bool(own_src & self.refs[tgt])
 
+    def same_product(self, src: Optional[int], tgt: Optional[int]) -> bool:
+        """Hai tờ cùng ghi mã của một thành phẩm."""
+        return src is not None and tgt is not None and bool(self.refs[src] & self.refs[tgt])
+
 
 def plan_part_replicas(doc: Any, msp: Any, edit_batch: Dict[str, Any], cancelled_boxes: Optional[List[Tuple[float, float, float, float]]] = None,
                        sheets: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
@@ -616,6 +749,8 @@ def plan_part_replicas(doc: Any, msp: Any, edit_batch: Dict[str, Any], cancelled
         busy.update(str(h).upper() for h in (u.get("scope_entity_handles") or []))
     for op in edit_batch.get("skin_offsets") or []:
         busy.update(str(h).upper() for h in [op.get("handle"), op.get("ref_handle")] + list(op.get("neighbor_handles") or []) if h)
+        for r in op.get("rigid_neighbors") or []:
+            busy.update(str(h).upper() for h in [r.get("handle")] + list(r.get("attached") or []) if h)
     for key in ("stretches", "isometric_stretches", "rotations", "point_moves"):
         for op in edit_batch.get(key) or []:
             busy.update(str(h).upper() for h in (op.get("target_handles") or []))
@@ -737,6 +872,11 @@ def plan_part_replicas(doc: Any, msp: Any, edit_batch: Dict[str, Any], cancelled
             _score_anchors(doc, msp, ops, pools, msp_items, busy, _in_cancelled)
         except Exception as exc:  # điểm neo chỉ để chọn phía giữ cố định; lỗi thì bản sao đổi y hệt hình nguồn
             logger.warning("Replica anchor scoring skipped: %s", exc)
+        try:
+            _follow_direct_edit_spans(doc, ops, ues, edit_batch.get("dimension_verifications"))
+        except Exception as exc:
+            logger.warning("Replica direct-span check skipped: %s", exc)
+        _keep_views_aligned(ops)
         logger.info("Same-part replicas (undimensioned copies): %s",
                     [(o["owner"], len(o["pairs"]), o["cover"], o["scale"], o["mirror"]) for o in ops])
         edit_batch["part_replicas"] = list(edit_batch.get("part_replicas") or []) + ops

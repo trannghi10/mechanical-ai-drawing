@@ -725,9 +725,14 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     if (me.MinPoint.X >= (isCompactRightSection ? box.MinPoint.X - 30.0 : box.MinPoint.X - Math.Clamp(cw * 0.30, 35.0, 120.0)))
                         continue;
 
+                    // Phần chồng lấn đã có từ bản gốc không phải do lần sửa: nửa đứng yên của CHÍNH hình chiếu đang sửa (sửa nửa
+                    // trái khung 1038) luôn "chồng" lên nửa trái, đẩy nó sang phải 208 mm là xé đôi hình chiếu.
+                    double? mPreMaxX = initialExtents != null && initialExtents.TryGetValue(mEnt.ObjectId, out var mPre)
+                        ? mPre.MaxPoint.X : (double?)null;
                     if (isCompactRightSection)
                     {
                         double needSec = (me.MaxPoint.X + desiredGap) - box.MinPoint.X;
+                        if (mPreMaxX.HasValue) needSec -= Math.Max(0.0, (mPreMaxX.Value + desiredGap) - box.MinPoint.X);
                         if (needSec > pushDx) pushDx = needSec;
                         continue;
                     }
@@ -738,6 +743,12 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                         if (me.MaxPoint.Y < ue.MinPoint.Y - 10.0 || me.MinPoint.Y > ue.MaxPoint.Y + 10.0)
                             continue;
                         double need = (me.MaxPoint.X + desiredGap) - ue.MinPoint.X;
+                        if (mPreMaxX.HasValue)
+                        {
+                            double uePreMin = initialExtents!.TryGetValue(unmodItems[idx].Ent.ObjectId, out var uPre)
+                                ? uPre.MinPoint.X : ue.MinPoint.X;
+                            need -= Math.Max(0.0, (mPreMaxX.Value + desiredGap) - uePreMin);
+                        }
                         if (need > pushDx) pushDx = need;
                     }
                 }
