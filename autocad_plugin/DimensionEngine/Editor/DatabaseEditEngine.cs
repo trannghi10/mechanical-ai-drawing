@@ -501,6 +501,9 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         EditCoordinateMapper.TryGetLinearFeet(tr.GetObject(fId, OpenMode.ForRead) as Dimension, out Point3d fa, out Point3d fb))
                         originalFeet[uEdit.TargetDimHandle] = (fa, fb);
                 }
+                var jointHealer = request.UniversalDimensionEdits.Count > 0 ? JointHealer.Capture(tr, msp) : null;
+                var roundShapes = RoundShapeKeeper.Capture(tr, msp, request.UniversalDimensionEdits
+                    .Select(u => TryGetObjectId(db, u.TargetDimHandle, out ObjectId rId) ? rId : ObjectId.Null).Where(id => !id.IsNull));
                 var holeRows = EvenHoleRowHelper.Capture(db, tr, new HashSet<string>(
                     request.UniversalDimensionEdits.Select(u => u.TargetDimHandle).Where(h => !string.IsNullOrEmpty(h)), StringComparer.OrdinalIgnoreCase));
                 foreach (var uEdit in request.UniversalDimensionEdits)
@@ -895,11 +898,25 @@ namespace AIDWGEditor.DimensionEngine.Editor
                     result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua đồng bộ thanh không ghi số: {bsEx.Message}]";
                 }
 
+                // 1.68. Hình tròn vẽ bằng nhiều đoạn thẳng ngắn: kéo xong phải vẫn tròn (trước khi chép sang bản sao)
+                try { roundShapes.Restore(tr, modifiedIds, concentricState.SolverPlacedDims, result.ChangeSummary); }
+                catch (System.Exception rsEx)
+                {
+                    result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua giữ hình tròn: {rsEx.Message}]";
+                }
+
                 // 1.7. Bản sao cùng chi tiết ở tờ khác / trong block: đổi y hệt nét nguồn vừa sửa
                 try { PartReplicaHelper.Apply(db, tr, replicaSnaps, modifiedIds, result.ChangeSummary); }
                 catch (System.Exception repEx)
                 {
                     result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua đồng bộ bản sao chi tiết: {repEx.Message}]";
+                }
+
+                // 1.75. Nét đường bao bị sót ngoài phạm vi sửa: kéo theo điểm nối đã dời để hình không bị hở
+                try { jointHealer?.Heal(tr, modifiedIds, result.ChangeSummary); }
+                catch (System.Exception jhEx)
+                {
+                    result.Message = (result.Message ?? string.Empty) + $" [Bỏ qua nối lại nét hở: {jhEx.Message}]";
                 }
 
                 // 2. Tự động neo lại toàn bộ chân đường Dim đã gắn kết và biên dịch lại Block *D...

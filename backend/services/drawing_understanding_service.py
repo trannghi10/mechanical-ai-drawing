@@ -87,7 +87,55 @@ def ready_understanding(document_id: str) -> Optional[Dict[str, Any]]:
         data = read(document_id)
     except Exception:
         return None
-    return data if data.get("status") == "ready" else None
+    if data.get("status") != "ready":
+        return None
+    _join_same_feature(data.get("dimensions") or [])
+    return data
+
+
+_NEUTRAL_WORDS = {"tren", "tong", "the", "bao", "toan", "bo", "chung", "cua", "chinh", "khoan"}
+
+
+def _join_same_feature(dims: List[Dict[str, Any]]) -> None:
+    """Tờ lắp ráp và tờ chi tiết cùng ghi một số đo của một chi tiết nhưng chuỗi kích thước quanh nó khác nhau nên bị tách
+    nhóm, và AI đặt tên hơi khác ("chiều dài tổng thể mặt bàn" / "... mặt bàn trên"). Cùng chi tiết, cùng phương, cùng giá
+    trị, một tên duy nhất trong mỗi hình, tên chỉ khác những từ không phân biệt được đặc trưng -> nối lại thành một nhóm.
+    Các tờ khác tỉ lệ cũng được nối. Đường kính ghi bằng kích thước thẳng: ngang hay đứng đều là một; AI hay gọi nhầm nó là bán
+    kính (bán kính không thể bằng đường kính của cùng một vật tròn)."""
+    def words(s: Any) -> Set[str]:
+        t = re.sub(r"\((?:hinh chieu[^)]*|nhin [^)]*|ngang|dung|dung sai)\)", " ", _norm(str(s or "")))
+        return set(re.findall(r"[a-z0-9]+", re.sub(r"\b(?:duong|ban) kinh\b", "dkinh", t)))
+
+    buckets: Dict[tuple, Dict[str, List[Dict[str, Any]]]] = {}
+    for d in dims:
+        g = str(d.get("group") or "")
+        if g and d.get("part") and d.get("feature"):
+            w = words(d["feature"])
+            ori = "tron" if "dkinh" in w and d.get("kind") == "linear" else g[:1]
+            buckets.setdefault((ori, round(float(d.get("value") or 0.0), 2), _norm(d["part"]), d.get("kind")), {}).setdefault(g, []).append(d)
+    for (_, _, part, _), groups in buckets.items():
+        # Một hình có hai chỗ cùng giá trị mang tên khác nhau (tấm đế / tấm đỉnh): không đoán, giữ nguyên
+        names_in_view: Dict[Any, Set[str]] = {}
+        for members in groups.values():
+            for m in members:
+                names_in_view.setdefault(m.get("view_id"), set()).add(" ".join(sorted(words(m["feature"]) - _NEUTRAL_WORDS)))
+        if len(groups) < 2 or any(len(v) > 1 for v in names_in_view.values()):
+            continue
+        kept: List[List[Dict[str, Any]]] = []
+        for _, members in sorted(groups.items(), key=lambda kv: (len(kv[0]), kv[0])):
+            w = words(members[0].get("feature"))
+            host = next((k for k in kept if w and (w ^ words(k[0].get("feature"))) <= _NEUTRAL_WORDS | words(part)), None)
+            if host is None:
+                kept.append(members)
+                continue
+            names = [n for n in dict.fromkeys(str(m.get("feature") or "") for m in host + members) if n]
+            kws = list(dict.fromkeys(names + [k for m in host + members for k in m.get("keywords") or []]))
+            for m in members:
+                m["group"] = host[0]["group"]
+                m["feature"] = host[0]["feature"]
+            host.extend(members)
+            for m in host:
+                m["keywords"] = kws
 
 
 def _dim_kind(e: Any) -> str:

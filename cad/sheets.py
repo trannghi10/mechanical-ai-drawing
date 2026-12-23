@@ -10,7 +10,7 @@ from ezdxf.math import BoundingBox2d
 from cad.catalog import text_of, load_document
 import cad.renderer_patch
 
-SHEET_VERSION = 31
+SHEET_VERSION = 34
 
 _LEGEND_KEYWORDS = (
     'tc keo kich thuoc', 'tieu chuan keo kich thuoc',
@@ -106,7 +106,49 @@ def excluded_regions(doc):
     for s in single_slash_regions(doc):
         if not any(r['layout']==s['layout'] and max(abs(a-b) for a,b in zip(r['bbox'],s['bbox']))<10 for r in result):
             result.append(s)
+    result.extend(r for r in _slashed_sheet_groups(doc) if not any(
+        q['layout'] == r['layout'] and max(abs(a - b) for a, b in zip(q['bbox'], r['bbox'])) < 10 for q in result))
     return result
+
+
+def _slashed_sheet_groups(doc):
+    """Một khung bao nhiều tờ, gạch chéo đúng từ góc này sang góc kia = bỏ cả cụm, không chỉ tờ mà nét gạch đi qua.
+    Khung bao cụm có thể rất dài nên không giới hạn tỉ lệ cạnh như khung của một tờ."""
+    from cad.block_frames import placed_frames, rectangles
+    out = []
+    for space in doc.layouts:
+        slashes = []
+        for e in space.query('LINE LWPOLYLINE'):
+            if e.dxftype() == 'LINE':
+                p, q = e.dxf.start, e.dxf.end
+            else:
+                pts = list(e.get_points('xy'))
+                if e.closed or len(pts) != 2:
+                    continue
+                p, q = pts
+            x0, x1 = sorted((float(p[0]), float(q[0])))
+            y0, y1 = sorted((float(p[1]), float(q[1])))
+            if x1 - x0 < 100 or y1 - y0 < 50:
+                continue
+            layer = doc.layers.get(e.dxf.layer) if e.dxf.layer in doc.layers else None
+            if (layer and (layer.is_off() or layer.is_frozen())) or e.dxf.get('invisible', 0):
+                continue
+            slashes.append(((x0, y0, x1, y1), e.dxf.handle))
+        if not slashes:
+            continue
+        frames = [f['bbox'] for f in placed_frames(doc, space) if f.get('bbox')]
+        for handle, points in rectangles(space):
+            box = [min(float(p[0]) for p in points), min(float(p[1]) for p in points),
+                   max(float(p[0]) for p in points), max(float(p[1]) for p in points)]
+            tol = max(0.01 * min(box[2] - box[0], box[3] - box[1]), 1.0)
+            mark = next((h for b, h in slashes if max(abs(u - v) for u, v in zip(b, box)) <= tol), None)
+            if mark is None:
+                continue
+            inner = [f for f in frames if box[0] - tol <= f[0] and f[2] <= box[2] + tol and box[1] - tol <= f[1]
+                     and f[3] <= box[3] + tol and (f[2] - f[0]) * (f[3] - f[1]) < 0.9 * (box[2] - box[0]) * (box[3] - box[1])]
+            if inner:
+                out.append({'layout': space.name, 'bbox': box, 'reason': 'sheet_group_slash', 'mark_ref': mark})
+    return out
 
 
 def discarded(box, space, regions):
@@ -413,7 +455,36 @@ def has_sheet_title_block(content):
     return False
 
 
-def _split_box_by_dividers(box, lines, depth=0):
+def _crossed_by_geometry(box, axis, value, geo_boxes):
+    """Có nét hình nào vắt NGANG qua đường này không. Đường kẻ chia tờ không bao giờ bị hình vẽ cắt qua; cạnh dài của chính sản phẩm
+    (cánh cửa, khung) thì có -> không được cắt đôi hình chiếu ở đó. Nét chạy suốt cả vùng là viền giấy, không tính."""
+    lo, hi, olo, ohi = box[axis], box[axis + 2], box[1 - axis], box[3 - axis]
+    for gb in geo_boxes:
+        if gb[axis] < value - 0.3 and gb[axis + 2] > value + 0.3 and gb[1 - axis] < ohi and gb[3 - axis] > olo:
+            if gb[axis + 2] - gb[axis] < 0.9 * (hi - lo):
+                return True
+    return False
+
+
+def _is_outline_edge(line, lines):
+    """Cạnh ngoài của một hình khép kín: ở CẢ hai đầu đều có nét vuông góc nối vào góc và mọi nét đó chỉ đi về một phía. Đường
+    chia tờ thì chạm giữa viền, hoặc có nét đi tiếp về cả hai phía."""
+    x1, y1, x2, y2 = line
+    ax = 0 if abs(x1 - x2) < 0.8 else 1
+    sides = []
+    for p in ((x1, y1), (x2, y2)):
+        here = set()
+        for q in lines:
+            if q == line:
+                continue
+            for a, b in (((q[0], q[1]), (q[2], q[3])), ((q[2], q[3]), (q[0], q[1]))):
+                if abs(a[0] - p[0]) <= 0.1 and abs(a[1] - p[1]) <= 0.1 and abs(b[ax] - a[ax]) > 1.0 and abs(b[1 - ax] - a[1 - ax]) < 0.8:
+                    here.add(1 if b[ax] > a[ax] else -1)
+        sides.append(here)
+    return len(sides[0]) == 1 and sides[0] == sides[1]
+
+
+def _split_box_by_dividers(box, lines, depth=0, geo_boxes=()):
     if depth >= 3:
         return [box]
     w = box[2] - box[0]
@@ -427,20 +498,22 @@ def _split_box_by_dividers(box, lines, depth=0):
         if abs(x1 - x2) < 0.8:
             lo_y, hi_y = min(y1, y2), max(y1, y2)
             span_y = min(hi_y, box[3]) - max(lo_y, box[1])
-            if box[0] + w * 0.15 < x1 < box[2] - w * 0.15 and span_y >= h * 0.75:
+            if box[0] + w * 0.15 < x1 < box[2] - w * 0.15 and span_y >= h * 0.75 and not _crossed_by_geometry(box, 0, x1, geo_boxes) and not (
+                    geo_boxes and _is_outline_edge((x1, y1, x2, y2), lines)):
                 v_divs.append((abs(x1 - (box[0] + box[2]) * 0.5), x1))
         elif abs(y1 - y2) < 0.8:
             lo_x, hi_x = min(x1, x2), max(x1, x2)
             span_x = min(hi_x, box[2]) - max(lo_x, box[0])
-            if box[1] + h * 0.15 < y1 < box[3] - h * 0.15 and span_x >= w * 0.75:
+            if box[1] + h * 0.15 < y1 < box[3] - h * 0.15 and span_x >= w * 0.75 and not _crossed_by_geometry(box, 1, y1, geo_boxes) and not (
+                    geo_boxes and _is_outline_edge((x1, y1, x2, y2), lines)):
                 h_divs.append((abs(y1 - (box[1] + box[3]) * 0.5), y1))
 
     if v_divs:
         split_x = min(v_divs)[1]
-        return _split_box_by_dividers([box[0], box[1], split_x, box[3]], lines, depth + 1) + _split_box_by_dividers([split_x, box[1], box[2], box[3]], lines, depth + 1)
+        return _split_box_by_dividers([box[0], box[1], split_x, box[3]], lines, depth + 1, geo_boxes) + _split_box_by_dividers([split_x, box[1], box[2], box[3]], lines, depth + 1, geo_boxes)
     if h_divs:
         split_y = min(h_divs)[1]
-        return _split_box_by_dividers([box[0], box[1], box[2], split_y], lines, depth + 1) + _split_box_by_dividers([box[0], split_y, box[2], box[3]], lines, depth + 1)
+        return _split_box_by_dividers([box[0], box[1], box[2], split_y], lines, depth + 1, geo_boxes) + _split_box_by_dividers([box[0], split_y, box[2], box[3]], lines, depth + 1, geo_boxes)
     return [box]
 
 
@@ -557,7 +630,9 @@ def _auto_partition_unframed_space(space, texts, geometry, dim_points, regions, 
         isl_texts = [t for _, t, pt in texts if pt is not None and inside(pt, isl) and t]
         if _is_drafting_legend(isl_texts):
             continue
-        split_boxes.extend(_split_box_by_dividers(isl, ortho_lines, depth=0))
+        # Không gian đã có tờ khung thật: vùng còn lại thường là bảng ô mẫu, đường kẻ ô bị nét khác cắt qua vẫn là đường chia
+        split_boxes.extend(_split_box_by_dividers(isl, ortho_lines, depth=0,
+                                                  geo_boxes=() if excluded_boxes else [gb for _, gb in geometry if gb]))
 
     results = []
     idx = 1
@@ -1078,7 +1153,17 @@ def discover_sheets(path):
         layout_tables[space.name] = tbls
         layout_segs[space.name] = segs
 
-    def has_cancellation_slash(box, space_name):
+    def has_free_ends(p1, p2, space_name):
+        """Hai đầu nét không nối với nét nào khác: nét gạch bỏ vẽ tay. Cạnh / đường tâm của chi tiết thì có nét nối vào."""
+        for p in (p1, p2):
+            for q1, q2 in layout_segs.get(space_name, []):
+                if (q1, q2) == (p1, p2):
+                    continue
+                if any(abs(q[0] - p[0]) <= 0.5 and abs(q[1] - p[1]) <= 0.5 for q in (q1, q2)):
+                    return False
+        return True
+
+    def has_cancellation_slash(box, space_name, frameless=False):
         w, h = box[2] - box[0], box[3] - box[1]
         if w < 100 or h < 50: return False
 
@@ -1105,7 +1190,9 @@ def discover_sheets(path):
                 (min_x - box[0]) <= 0.12 * w and
                 (box[2] - max_x) <= 0.12 * w and
                 abs(dy) <= max(0.08 * h, 25.0) and
-                0.25 <= rel_y <= 0.85):
+                0.25 <= rel_y <= 0.85 and
+                # Vùng không có khung tờ ôm sát chính chi tiết: nét ngang dài suốt vùng là cạnh/đường tâm của chi tiết
+                not frameless):
                 return True
 
             # 2. Diagonal slashes across the sheet:
@@ -1128,11 +1215,13 @@ def discover_sheets(path):
                     sx = abs(cp2[0] - cp1[0]) / w
                     sy = abs(cp2[1] - cp1[1]) / h
                     if (sx >= 0.70 and sy >= 0.20) or (sy >= 0.70 and sx >= 0.20) or (sx >= 0.45 and sy >= 0.45):
-                        return True
+                        if not frameless or has_free_ends(p1, p2, space_name):
+                            return True
         return False
 
     final_sheets = [s for s in combined if not encloses_multiple_sheets(s, combined) and not any(is_nested_detail_view(s, other) for other in combined)]
-    final_sheets = [s for s in final_sheets if not has_cancellation_slash(s['bbox'], s.get('layout', 'Model'))]
+    final_sheets = [s for s in final_sheets if not has_cancellation_slash(
+        s['bbox'], s.get('layout', 'Model'), frameless=s.get('read_status') in ('auto_partitioned', 'layout_extent'))]
     if not final_sheets:
         try:
             msp = doc.modelspace()

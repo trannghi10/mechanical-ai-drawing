@@ -2679,6 +2679,115 @@ def _keep_inside_detail_circle(doc: Any, dim_handle: str, scope: List[str]) -> L
         return scope
 
 
+def _recs_by_dim(sheet_records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    return {str(d.get("handle") or "").upper(): rec for rec in sheet_records for d in (rec.get("dims") or [])}
+
+
+def _drop_neighbour_frame_lines(doc: Any, rec: Optional[Dict[str, Any]], scope: List[str]) -> List[str]:
+    """Tờ không có khung: vùng bao có thể chạm viền giấy của tờ BÊN CẠNH. Nét dài nằm đúng mép vùng mà nối vuông góc với một
+    nét chạy hẳn ra ngoài vùng là viền của tờ kia -> không kéo."""
+    if not rec or not _is_frameless_sheet(rec.get("sheet")):
+        return scope
+    x0, y0, x1, y1 = [float(v) for v in rec["bbox"]]
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        return scope
+    pad = 0.01 * max(w, h)
+    suspects = []
+    for sh in scope:
+        e = doc.entitydb.get(sh)
+        if e is None or e.dxftype() != "LINE":
+            continue
+        a, b = e.dxf.start, e.dxf.end
+        if abs(a.x - b.x) <= 0.05 and min(abs(a.x - x0), abs(a.x - x1)) <= pad:
+            suspects.append((sh, 0, a, b))
+        elif abs(a.y - b.y) <= 0.05 and min(abs(a.y - y0), abs(a.y - y1)) <= pad:
+            suspects.append((sh, 1, a, b))
+    if not suspects:
+        return scope
+    drop: Set[str] = set()
+    for ln in doc.modelspace().query("LINE"):
+        p, q = ln.dxf.start, ln.dxf.end
+        for sh, ax, a, b in suspects:
+            lo, hi, far, near = (x0, x1, max(p.x, q.x), min(p.x, q.x)) if ax == 0 else (y0, y1, max(p.y, q.y), min(p.y, q.y))
+            size = hi - lo
+            if far < hi + 0.25 * size and near > lo - 0.25 * size:
+                continue
+            if any(abs(u.x - v.x) <= 0.05 and abs(u.y - v.y) <= 0.05 for u in (p, q) for v in (a, b)):
+                drop.add(sh)
+    return [s for s in scope if s not in drop] if drop else scope
+
+
+def _drop_isometric_clusters(doc: Any, dim_handle: str, scope: List[str]) -> List[str]:
+    """Hình phối cảnh 3D đặt sát hình chiếu phẳng nên bản đồ hình chiếu gộp chung một vùng: kéo giãn theo phương ngang/đứng
+    sẽ làm méo hình phối cảnh. Tách phạm vi thành các cụm rời nhau, bỏ cụm mà đa số nét nằm xiên và chân kích thước
+    đang sửa không chạm tới."""
+    dim = doc.entitydb.get(str(dim_handle).upper())
+    if dim is None or len(scope) < 12:
+        return scope
+    feet = [p for p in (dim.dxf.get("defpoint2"), dim.dxf.get("defpoint3")) if p is not None]
+    items = []
+    for h in scope:
+        e = doc.entitydb.get(h)
+        if e is None or e.dxftype() in ("DIMENSION", "TEXT", "MTEXT", "LEADER", "MULTILEADER", "HATCH", "INSERT"):
+            continue
+        bb = _dxf_entity_bbox(e, doc=doc)
+        if bb:
+            items.append((h, e, bb))
+    if len(items) < 12:
+        return scope
+    span = max(max(i[2][2] for i in items) - min(i[2][0] for i in items), max(i[2][3] for i in items) - min(i[2][1] for i in items))
+    pad = max(0.5, min(6.0, 0.006 * span))
+    order = sorted(range(len(items)), key=lambda k: items[k][2][0])
+    parent = list(range(len(items)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    active: List[int] = []
+    for k in order:
+        b = items[k][2]
+        active = [a for a in active if items[a][2][2] + pad >= b[0]]
+        for a in active:
+            c = items[a][2]
+            if c[1] - pad <= b[3] and b[1] - pad <= c[3]:
+                parent[find(a)] = find(k)
+        active.append(k)
+    groups: Dict[int, List[int]] = {}
+    for k in range(len(items)):
+        groups.setdefault(find(k), []).append(k)
+    if len(groups) < 2:
+        return scope
+    drop: Set[str] = set()
+    for ks in groups.values():
+        box = (min(items[k][2][0] for k in ks), min(items[k][2][1] for k in ks),
+               max(items[k][2][2] for k in ks), max(items[k][2][3] for k in ks))
+        if any(box[0] - 1.0 <= float(p.x) <= box[2] + 1.0 and box[1] - 1.0 <= float(p.y) <= box[3] + 1.0 for p in feet):
+            continue
+        slant = straight = 0.0
+        n_slant = 0
+        for k in ks:
+            for a, b in _entity_segments(items[k][1]):
+                dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+                ln = math.hypot(dx, dy)
+                if ln < 1e-3:
+                    continue
+                if min(dx, dy) > 0.12 * ln:
+                    slant += ln
+                    n_slant += 1
+                else:
+                    straight += ln
+        if n_slant >= 6 and slant > 1.2 * straight:
+            drop.update(items[k][0] for k in ks)
+    if not drop or len(drop) >= len(items):
+        return scope
+    logger.info("Left %d isometric-view entities out of flat edit %s", len(drop), dim_handle)
+    return [h for h in scope if h not in drop]
+
+
 def _drop_other_scale_clusters(doc: Any, dim_handle: str, scope: List[str]) -> List[str]:
     """Một khung tờ có thể chứa nhiều hình chiếu khác tỉ lệ (1:10, 1:5, 2.5:1): vết cắt kéo giãn hình của kích thước đang
     sửa chạy xuyên sang hình khác tỉ lệ sẽ làm hình đó sai (vd +30 mm ở 1:5 thành +60 mm ở 1:10). Gom hình trong phạm vi
@@ -2939,8 +3048,19 @@ def _dxf_entity_bbox(
     return None
 
 
+def _is_frameless_sheet(sheet: Optional[Dict[str, Any]]) -> bool:
+    """'Tờ' chỉ là vùng bao tự chia quanh hình (bản vẽ không có khung tên trong Model): mép vùng chính là cạnh ngoài của
+    chi tiết, không phải viền giấy, nên không được lọc bỏ nét sát mép hay dải đáy như khung tên."""
+    if not sheet:
+        return False
+    return (str(sheet.get("read_status") or "") in ("auto_partitioned", "layout_extent")
+            or str(sheet.get("id") or "") == "MODEL_SHEET_1")
+
+
 def _sheet_title_cutoff_y(rec: Dict[str, Any], msp: Any = None) -> float:
     """Compute real bottom title-block cutoff Y without truncating ModelSpace views when title block lives inside BorderBlock."""
+    if _is_frameless_sheet(rec.get("sheet")):
+        return rec["bbox"][1] - 1000.0
     cached = rec.get("_title_cutoff_y")
     if cached is not None:
         return cached
@@ -3010,6 +3130,7 @@ def _collect_dxf_dim_scope_fallback(
     sheet_bbox: List[float],
     target_pt1: Tuple[float, float],
     target_pt2: Tuple[float, float],
+    frameless: bool = False,
 ) -> List[str]:
     """Gom các đối tượng hình học cục bộ quanh đường Dim trên các tờ không có view trong drawing_map (vd tờ tổ phôi laser 1000x2000)."""
     min_sx, min_sy, max_sx, max_sy = sheet_bbox[:4]
@@ -3030,7 +3151,7 @@ def _collect_dxf_dim_scope_fallback(
             continue
         ew, eh = bb[2] - bb[0], bb[3] - bb[1]
         # Bỏ khung bản vẽ, khung bao nội bộ nhiều hình chiếu & khung phôi tôn lớn (1000x2000, 1500x3000, 1220x2440...)
-        if _is_enclosure_subframe(ent, bb, sh_w, sh_h):
+        if not frameless and _is_enclosure_subframe(ent, bb, sh_w, sh_h):
             continue
         _is_std_plate = any(
             (abs(ew - a) < 25.0 and abs(eh - b) < 25.0) or (abs(ew - b) < 25.0 and abs(eh - a) < 25.0)
@@ -4114,6 +4235,9 @@ def _propagate_edits_across_all_dwg_sheets(
             if ebb_f is None:
                 cleaned.append(hu)
                 continue
+            if _is_frameless_sheet(rec.get("sheet")):
+                cleaned.append(hu)
+                continue
             # Bỏ qua mọi nét thuộc dải khung tên (dưới 16.5% tờ), bảng lịch sử sửa đổi, đường viền bao 4 cạnh
             if ebb_f[3] <= title_top_y + 2.0:
                 continue
@@ -4163,9 +4287,12 @@ def _propagate_edits_across_all_dwg_sheets(
                 continue
             if _in_protected_table_box(rec, ebb_o):
                 continue
-            if ebb_o[0] < sbb_o[0] + 10.0 or ebb_o[2] > sbb_o[2] - 10.0 or ebb_o[1] <= sbb_o[1] + 22.0 or ebb_o[3] >= sbb_o[3] - 22.0:
-                continue
-            if _is_enclosure_subframe(ent_o, ebb_o, sw_o, sh_o):
+            if not _is_frameless_sheet(rec.get("sheet")):
+                if ebb_o[0] < sbb_o[0] + 10.0 or ebb_o[2] > sbb_o[2] - 10.0 or ebb_o[1] <= sbb_o[1] + 22.0 or ebb_o[3] >= sbb_o[3] - 22.0:
+                    continue
+                if _is_enclosure_subframe(ent_o, ebb_o, sw_o, sh_o):
+                    continue
+            elif not (sbb_o[0] - 1.0 <= ebb_o[0] and ebb_o[2] <= sbb_o[2] + 1.0 and sbb_o[1] - 1.0 <= ebb_o[1] and ebb_o[3] <= sbb_o[3] + 1.0):
                 continue
             eh_o = str(ent_o.dxf.handle).upper()
             if tp_o == "CIRCLE":
@@ -4358,7 +4485,7 @@ def _propagate_edits_across_all_dwg_sheets(
                             merged.append(eh)
                 # Nếu chưa tìm thấy view trong drawing_map -> mới dùng fallback connected component quanh đường Dim
                 if not merged:
-                    for eh in _collect_dxf_dim_scope_fallback(doc, msp, rec["bbox"], d["p1"], d["p2"]):
+                    for eh in _collect_dxf_dim_scope_fallback(doc, msp, rec["bbox"], d["p1"], d["p2"], _is_frameless_sheet(rec.get("sheet"))):
                         if eh not in seen:
                             seen.add(eh)
                             merged.append(eh)
@@ -4393,7 +4520,7 @@ def _propagate_edits_across_all_dwg_sheets(
                 if merged:
                     return merged
             if info:
-                direct_fb = _collect_dxf_dim_scope_fallback(doc, msp, rec["bbox"], d["p1"], d["p2"])
+                direct_fb = _collect_dxf_dim_scope_fallback(doc, msp, rec["bbox"], d["p1"], d["p2"], _is_frameless_sheet(rec.get("sheet")))
                 view_h = list(rec["view_scope_map"].get(vid, []) or info["entity_handles"])
                 seen_info = set(view_h)
                 for eh in direct_fb:
@@ -4404,7 +4531,7 @@ def _propagate_edits_across_all_dwg_sheets(
                 return view_h
 
         # Fallback: tìm view gần dim nhất + luôn ghép nối trực tiếp connected component quanh [p1, p2] để không sót viền bao
-        direct_fb = _collect_dxf_dim_scope_fallback(doc, msp, rec["bbox"], d["p1"], d["p2"])
+        direct_fb = _collect_dxf_dim_scope_fallback(doc, msp, rec["bbox"], d["p1"], d["p2"], _is_frameless_sheet(rec.get("sheet")))
         dmid = d["mid"]
         best_vid, best_d = None, 1e18
         for v in rec["views"]:
@@ -5729,6 +5856,7 @@ def _propagate_edits_across_all_dwg_sheets(
         edit_batch=edit_batch,
         extra_dim_to_sheet=extra_dim_to_sheet,
         extra_txt_to_sheet=extra_txt_to_sheet,
+        request_text=request_text or "",
     )
     if iso_stretches:
         edit_batch["isometric_stretches"] = iso_stretches
@@ -5876,11 +6004,13 @@ def _propagate_edits_across_all_dwg_sheets(
     try:
         # Mọi lệnh kéo (kể cả lệnh lan sang tờ khác / hình trích tỉ lệ 5:1, 8:1): không được kéo hình chiếu khác tỉ lệ
         # nằm chung vùng (hình trích 8:1 kéo 40 -> 44 làm tấm ở hình 1:1 cạnh đó tụt 2 mm).
+        rec_of_dim = _recs_by_dim(sheet_records)
         for ue_sc in edit_batch.get("universal_dimension_edits") or []:
             sc_h = str(ue_sc.get("target_dim_handle") or "")
             sc_in = [str(x).upper() for x in (ue_sc.get("scope_entity_handles") or [])]
             if sc_h and len(sc_in) >= 4:
-                ue_sc["scope_entity_handles"] = _keep_inside_detail_circle(doc, sc_h, _drop_other_scale_clusters(doc, sc_h, sc_in))
+                ue_sc["scope_entity_handles"] = _drop_isometric_clusters(
+                    doc, sc_h, _drop_neighbour_frame_lines(doc, rec_of_dim.get(sc_h.upper()), _keep_inside_detail_circle(doc, sc_h, _drop_other_scale_clusters(doc, sc_h, sc_in))))
     except Exception as sc_err:
         logger.warning("Final scale-cluster scope pass skipped: %s", sc_err)
     try:
@@ -5919,7 +6049,7 @@ def _propagate_edits_across_all_dwg_sheets(
     except Exception as cov_err:
         logger.warning("Focus coverage pass skipped: %s", cov_err)
     try:
-        _plan_feature_position_moves(doc, msp, edit_batch, views_list, extra_dim_meta, extra_dim_to_sheet, dim_handle_to_sheet)
+        _plan_feature_position_moves(doc, msp, edit_batch, views_list, extra_dim_meta, extra_dim_to_sheet, dim_handle_to_sheet, request_text)
     except Exception as fp_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Feature-position move planning skipped: %s", fp_err)
     try:
@@ -5936,6 +6066,19 @@ def _propagate_edits_across_all_dwg_sheets(
                       if str(r.get("layout") or "Model").lower() == "model" and r.get("bbox")]
     except Exception:
         canc_boxes = []
+    _drop_edits_on_discarded_sheets(doc, edit_batch, canc_boxes, sheet_list)
+    try:
+        _adopt_coincident_outlines(doc, msp, edit_batch)
+    except Exception as co_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Coincident outline scan skipped: %s", co_err)
+    try:
+        _merge_echo_neighbour_edits(doc, edit_batch, request_text)
+    except Exception as en_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Echo-neighbour check skipped: %s", en_err)
+    try:
+        _pair_round_shape_dims(doc, msp, edit_batch)
+    except Exception as rd_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
+        logger.warning("Round-shape dimension pairing skipped: %s", rd_err)
     thick_change = dict(edit_batch.get("_thickness_change") or {})
     try:
         _plan_thickness_fit_dims(doc, msp, edit_batch, sheet_list, dxf_dims, _build_sheet_record, _resolve_dim_view_id,
@@ -5982,8 +6125,9 @@ def _propagate_edits_across_all_dwg_sheets(
     try:
         # Cùng chi tiết vẽ lại ở chỗ KHÔNG ghi số (tờ lắp ráp, trong block, xoay/lật/khác tỉ lệ): nhận theo hình dạng và
         # đổi y hệt hình vừa sửa.
-        from backend.services.part_replica_planner import plan_part_replicas
+        from backend.services.part_replica_planner import plan_bow_twins, plan_part_replicas
         plan_part_replicas(doc, msp, edit_batch, canc_boxes, sheet_list)
+        plan_bow_twins(doc, msp, edit_batch, canc_boxes)
     except Exception as rep_err:  # quy tắc bổ trợ: lỗi thì giữ nguyên kế hoạch cũ
         logger.warning("Same-part replica planning skipped: %s", rep_err)
     try:
@@ -6006,6 +6150,7 @@ def _propagate_edits_across_all_dwg_sheets(
     try:
         # Chạy SAU CÙNG: các bước trên còn bỏ lệnh sửa tổng thừa / thêm lệnh phủ, kiểm tra của lệnh đã bỏ không được
         # còn là kiểm tra cứng (vd tổng 80.9 của lệnh bị bỏ làm hủy cả lần sửa 3 thay đổi).
+        _order_nested_edits(doc, edit_batch)
         _relax_multi_change_verifications(edit_batch, request_text)
     except Exception as mv_err:
         logger.warning("Multi-change verification relax skipped: %s", mv_err)
@@ -6833,6 +6978,10 @@ def _drop_unfocused_derived_edits(
             # Chỉ đổi bước lỗ: kích thước bao (tổng chuỗi 12 + 51 + 12 = 75) KHÔNG đổi theo, kể cả ở cùng hình chiếu — lỗ dời
             # bên trong chi tiết, khoảng mép tự đổi theo vị trí lỗ mới.
             if in_scope and pitch_only and not _pitch_on_hole_centers(doc, h):
+                in_scope = False
+            # Bước lỗ KHÁC số chỉ là hệ quả khi nó là một nửa / gấp đôi bước được yêu cầu (ghi từ đường tâm); bước của cụm lỗ
+            # khác (100 cạnh cụm 83) không liên quan.
+            if in_scope and pitch_only and not any(abs(m * k - o) <= 0.06 for o in olds for k in (2.0, 0.5)):
                 in_scope = False
             if not in_scope:
                 dropped.append(h)
@@ -8031,6 +8180,52 @@ def _retarget_to_focus_dims(
         logger.info("Focus retarget: chuyển lệnh sửa %s sang kích thước người dùng nói tới", changed)
 
 
+def _stray_view_dim(doc: Any, handle: str, sheet_records: List[Dict[str, Any]]) -> Optional[Tuple[Dict[str, Any], List[str]]]:
+    """Hình chiếu người vẽ đặt TRÀN ra ngoài khung tờ (không tờ nào nhận): trả về kích thước và cụm nét liền nhau quanh hai chân,
+    chỉ lấy nét có tâm nằm ngoài mọi tờ (không vơ viền/khung tên của tờ bên cạnh)."""
+    dim = doc.entitydb.get(str(handle or "").upper())
+    try:
+        if dim is None or dim.dxftype() != "DIMENSION" or (int(dim.dxf.get("dimtype", 0)) & 7) != 0:
+            return None
+        ang = float(dim.dxf.get("angle", 0.0) or 0.0) % 180.0
+        ori = "Horizontal" if min(ang, 180.0 - ang) <= 0.01 else "Vertical" if abs(ang - 90.0) <= 0.01 else None
+        p1, p2 = [(float(p.x), float(p.y)) for p in (dim.dxf.defpoint2, dim.dxf.defpoint3)]
+        raw = float(dim.get_measurement())
+    except Exception:
+        return None
+    sheets = [r["bbox"] for r in sheet_records if r.get("bbox")]
+    inside = lambda x, y: any(b[0] <= x <= b[2] and b[1] <= y <= b[3] for b in sheets)
+    if ori is None or raw <= 1e-6 or inside(*p1) or inside(*p2):
+        return None
+    items = []
+    for e in doc.modelspace():
+        if e.dxftype() not in ("LINE", "ARC", "CIRCLE", "LWPOLYLINE", "ELLIPSE", "SPLINE", "INSERT", "POLYLINE"):
+            continue
+        b = _dxf_entity_bbox(e, doc=doc)
+        if not b or max(b[2] - b[0], b[3] - b[1]) > 6.0 * raw or inside((b[0] + b[2]) / 2, (b[1] + b[3]) / 2):
+            continue
+        items.append((str(e.dxf.handle).upper(), b))
+    pad = max(0.3, 0.01 * raw)
+    grown = [(p[0], p[1], p[0], p[1]) for p in (p1, p2)]
+    scope: List[str] = []
+    rest = items
+    while grown:
+        hit = [it for it in rest if any(it[1][0] <= g[2] + pad and it[1][2] >= g[0] - pad and it[1][1] <= g[3] + pad and it[1][3] >= g[1] - pad
+                                        for g in grown)]
+        if not hit:
+            break
+        got = {h for h, _ in hit}
+        scope += [h for h, _ in hit]
+        rest = [it for it in rest if it[0] not in got]
+        grown = [b for _, b in hit]
+        if len(scope) > 4000:
+            return None
+    if not scope:
+        return None
+    return {"handle": str(handle).upper(), "orientation": ori, "measurement": _shown_measurement(doc, dim) or raw, "p1": p1, "p2": p2,
+            "is_circular": False}, scope
+
+
 def _cover_missed_focus_dims(
     doc: Any,
     edit_batch: Dict[str, Any],
@@ -8080,9 +8275,17 @@ def _cover_missed_focus_dims(
     merged: List[str] = []
     for old_v, hs in understanding_focus.items():
         for h in sorted(hs):
-            if h in handled or h not in dim_rec:
+            if h in handled:
                 continue
-            rec, d = dim_rec[h]
+            stray_scope: List[str] = []
+            if h not in dim_rec:
+                stray = _stray_view_dim(doc, h, sheet_records)
+                if stray is None:
+                    continue
+                d, stray_scope = stray
+                rec: Dict[str, Any] = {}
+            else:
+                rec, d = dim_rec[h]
             ori = d.get("orientation")
             if ori not in ("Horizontal", "Vertical") or d.get("is_circular"):
                 continue
@@ -8110,8 +8313,11 @@ def _cover_missed_focus_dims(
             if twin is None:
                 continue
             td, tue = twin
-            vid = resolve_view(rec, d)
-            scope = [str(x).upper() for x in (rec.get("view_scope_map") or {}).get(vid or "", [])]
+            if stray_scope:
+                scope = stray_scope
+            else:
+                vid = resolve_view(rec, d)
+                scope = [str(x).upper() for x in (rec.get("view_scope_map") or {}).get(vid or "", [])]
             if not scope:
                 continue
             t_scope = [str(x).upper() for x in tue.get("scope_entity_handles") or []]
@@ -8503,6 +8709,9 @@ def _order_placements_like_children(child_pts: List[Tuple[float, float]], placem
 _HOLE_CENTER_CACHE: Dict[int, Tuple[Any, List[Tuple[float, float]]]] = {}
 
 
+_SLOT_END_CACHE: Dict[int, Dict[Tuple[float, float], int]] = {}
+
+
 def _pitch_on_hole_centers(doc: Any, handle: str) -> bool:
     """Kích thước thẳng có HAI chân đều nằm ở tâm lỗ tròn nhỏ (bước lỗ / khoảng cách tâm-tâm)."""
     key = id(doc)
@@ -8515,6 +8724,13 @@ def _pitch_on_hole_centers(doc: Any, handle: str) -> bool:
                     pts.append((float(c.dxf.center.x), float(c.dxf.center.y), float(c.dxf.radius)))
             except Exception:
                 continue
+        slot_of: Dict[Tuple[float, float], int] = {}
+        for i, sl in enumerate(_loose_slots(doc.modelspace(), 60.0)):  # rãnh hai đầu tròn vẽ nét rời: hai tâm cung đầu rãnh
+            for c_ in sl["ends"]:
+                slot_of[(round(c_[0], 2), round(c_[1], 2))] = i
+                pts.append((c_[0], c_[1], min(sl["w"], sl["hh"]) / 2.0))
+        _SLOT_END_CACHE.clear()
+        _SLOT_END_CACHE[key] = slot_of
         _HOLE_CENTER_CACHE.clear()
         _HOLE_CENTER_CACHE[key] = (doc, pts)
         hit = _HOLE_CENTER_CACHE[key]
@@ -8529,6 +8745,10 @@ def _pitch_on_hole_centers(doc: Any, handle: str) -> bool:
             ax = 0 if min(ang, 180.0 - ang) <= 0.01 else (1 if abs(ang - 90.0) <= 0.01 else None)
     except Exception:
         return False
+
+    ends = [_SLOT_END_CACHE.get(key, {}).get((round(x_, 2), round(y_, 2))) for x_, y_ in feet]
+    if ends[0] is not None and ends[0] == ends[1]:
+        return False  # hai đầu của CÙNG một rãnh: chiều dài rãnh
 
     def on_hole(px: float, py: float) -> bool:
         for cx, cy, r in hit[1]:
@@ -8691,6 +8911,129 @@ def _shown_measurement(doc: Any, dim: Any) -> Optional[float]:
     return round(meas * lfac, 6)
 
 
+def _edits_left_after_hole_moves(doc: Any, ues: List[Dict[str, Any]], handled: List[str], request_text: str) -> List[Dict[str, Any]]:
+    """Các phép kéo giãn còn lại sau khi kích thước vị trí lỗ đã chuyển thành dời lỗ. Mọi kích thước người dùng yêu cầu đã là
+    dời lỗ thì thân chi tiết đứng yên: phép kéo giãn suy ra thêm (không phải số người dùng nêu, cũng không phải nửa của số đó ở
+    kích thước ghi từ đường tâm) sẽ dời lỗ lần thứ hai -> bỏ."""
+    left = [ue for ue in ues if str(ue.get("target_dim_handle") or "").upper() not in handled]
+    if not left:
+        return left
+    from backend.services.dwg_constraint_solver import resolve_request_transitions
+    try:
+        olds = [float(p["old"]) for p in (resolve_request_transitions(request_text or "") or []) if p.get("old") is not None]
+    except Exception:
+        olds = []
+    if not olds:
+        return left
+
+    def asked(ue: Dict[str, Any]) -> bool:
+        ent = doc.entitydb.get(str(ue.get("target_dim_handle") or "").upper())
+        val = _shown_measurement(doc, ent) if ent is not None else None
+        return val is None or bool(ue.get("added_for_named_pair")) or any(
+            abs(val * k - o) <= 0.05 for o in olds for k in (1.0, 2.0, 0.5))
+
+    if any(asked(ue) for ue in ues if ue not in left):
+        kept = [ue for ue in left if asked(ue)]
+        if len(kept) != len(left):
+            logger.info("Dropped %d derived stretch edits: request is a hole move", len(left) - len(kept))
+        return kept
+    return left
+
+
+def _loose_slots(msp: Any, max_size: float) -> List[Dict[str, Any]]:
+    """Rãnh hai đầu tròn vẽ bằng nét RỜI (hai cung nửa vòng + hai cạnh thẳng). Kích thước vị trí rãnh thường bắt vào tâm một trong
+    hai cung đầu rãnh, nên giữ lại cả hai tâm cung."""
+    def key(p: Any) -> Tuple[int, int]:
+        return (int(round(p[0] / 0.02)), int(round(p[1] / 0.02)))
+
+    arcs: List[Tuple[str, Tuple[float, float], float, Tuple[int, int], Tuple[int, int], Any]] = []
+    for a in msp.query("ARC"):
+        try:
+            r = float(a.dxf.radius)
+            sweep = (float(a.dxf.end_angle) - float(a.dxf.start_angle)) % 360.0
+            if abs(sweep - 180.0) > 1.0 or 2 * r > max_size:
+                continue
+            s, e = a.start_point, a.end_point
+            arcs.append((str(a.dxf.handle).upper(), (float(a.dxf.center.x), float(a.dxf.center.y)), r, key(s), key(e), (s, e)))
+        except Exception:
+            continue
+    if len(arcs) < 2:
+        return []
+    arc_at: Dict[Tuple[int, int], List[int]] = {}
+    for i, a in enumerate(arcs):
+        for k in (a[3], a[4]):
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    arc_at.setdefault((k[0] + dx, k[1] + dy), []).append(i)
+    links: Dict[Tuple[int, int], List[str]] = {}
+    for ln in msp.query("LINE"):
+        ia = arc_at.get(key(ln.dxf.start)) or []
+        ib = arc_at.get(key(ln.dxf.end)) or []
+        for i in set(ia):
+            for j in set(ib):
+                if i != j and abs(arcs[i][2] - arcs[j][2]) <= 0.02:
+                    links.setdefault((min(i, j), max(i, j)), []).append(str(ln.dxf.handle).upper())
+    out = []
+    for (i, j), lines in links.items():
+        if len(set(lines)) < 2:
+            continue
+        (h1, c1, r, *_), (h2, c2, *_r) = arcs[i], arcs[j]
+        bb = (min(c1[0], c2[0]) - r, min(c1[1], c2[1]) - r, max(c1[0], c2[0]) + r, max(c1[1], c2[1]) + r)
+        w, h = bb[2] - bb[0], bb[3] - bb[1]
+        if max(w, h) > max_size:
+            continue
+        out.append({"h": h1, "hs": [h1, h2] + sorted(set(lines)), "c": ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2),
+                    "w": w, "hh": h, "bb": bb, "ends": [c1, c2]})
+    return out
+
+
+def _order_nested_edits(doc: Any, edit_batch: Dict[str, Any]) -> None:
+    """Hai kích thước lồng nhau chung một chân (69 nằm trong 97.5), cùng tăng một lượng: sửa cái NGOÀI trước thì vết cắt nằm ở
+    đoạn chỉ có ở cái ngoài, sau đó cái trong lại nâng cả hai -> dời gấp đôi. Sửa cái trong trước, cái ngoài tự đúng số."""
+    ues = list(edit_batch.get("universal_dimension_edits") or [])
+    if len(ues) < 2:
+        return
+
+    def info(ue: Dict[str, Any]) -> Optional[Tuple[int, float, float, float]]:
+        ent = doc.entitydb.get(str(ue.get("target_dim_handle") or "").upper())
+        try:
+            if ent is None or (int(ent.dxf.get("dimtype", 0)) & 7) not in (0, 1) or ue.get("new_measurement") is None:
+                return None
+            a, b = ent.dxf.defpoint2, ent.dxf.defpoint3
+            m = float(ent.get_measurement())
+        except Exception:
+            return None
+        ax = 0 if abs(abs(a.x - b.x) - m) <= 0.05 else 1 if abs(abs(a.y - b.y) - m) <= 0.05 else -1
+        if ax < 0:
+            return None
+        return ax, min(a[ax], b[ax]), max(a[ax], b[ax]), float(ue["new_measurement"]) - (_shown_measurement(doc, ent) or m)
+
+    rows = [(ue, info(ue), {str(h).upper() for h in ue.get("scope_entity_handles") or []}) for ue in ues]
+
+    def inside(i: int, j: int) -> bool:
+        a, b = rows[i][1], rows[j][1]
+        if not a or not b or a[0] != b[0] or abs(a[3] - b[3]) > 1e-3 or (a[2] - a[1]) >= (b[2] - b[1]) - 0.3:
+            return False
+        if abs(a[1] - b[1]) > 0.3 and abs(a[2] - b[2]) > 0.3:
+            return False
+        common = len(rows[i][2] & rows[j][2])
+        return common * 2 >= max(1, min(len(rows[i][2]), len(rows[j][2])))
+
+    order = list(range(len(rows)))
+    for _ in range(len(rows)):
+        moved = False
+        for x in range(len(order)):
+            for y in range(x + 1, len(order)):
+                if inside(order[y], order[x]):
+                    order.insert(x, order.pop(y))
+                    moved = True
+        if not moved:
+            break
+    if order != list(range(len(rows))):
+        edit_batch["universal_dimension_edits"] = [ues[k] for k in order]
+        logger.info("Nested edits reordered inner-first: %s", [ues[k].get("target_dim_handle") for k in order])
+
+
 def _plan_feature_position_moves(
     doc: Any,
     msp: Any,
@@ -8699,6 +9042,7 @@ def _plan_feature_position_moves(
     extra_dim_meta: Dict[str, Any],
     extra_dim_to_sheet: Dict[str, Any],
     dim_handle_to_sheet: Dict[str, Any],
+    request_text: str = "",
 ) -> None:
     """Kích thước VỊ TRÍ lỗ/rãnh (một chân ở tâm một lỗ/rãnh nhỏ, chân kia ở mép/đường chuẩn):
     đổi giá trị = DỜI lỗ/rãnh (cả hàng lỗ cùng cỡ cùng hàng trong hình chiếu), không kéo giãn thân chi tiết.
@@ -8736,15 +9080,24 @@ def _plan_feature_position_moves(
             w, h = bb[2] - bb[0], bb[3] - bb[1]
             if max(w, h) <= 1e-6 or max(w, h) > MAX_FEAT:
                 continue
+            if min(w, h) <= max(0.05, 0.02 * max(w, h)):
+                continue  # nét gấp khúc nằm dẹt = cạnh tròn nhìn ngang (mép bích, đầu bu lông), không phải lỗ
             feats.append({"h": str(e.dxf.handle).upper(), "c": ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2), "w": w, "hh": h, "bb": bb})
         except Exception:
             continue
+    feats += _loose_slots(msp, MAX_FEAT)
     if not feats:
         return
+
+    def aligned(f: Dict[str, Any], v: float, ax_: int) -> bool:
+        return any(abs(c_[ax_] - v) <= TOL for c_ in [f["c"]] + f.get("ends", []))
 
     def feat_at(pt: Tuple[float, float], ax: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Lỗ có tâm tại pt; hoặc (hình chiếu cạnh) lỗ có đường tâm theo trục đo `ax` đi qua pt và pt nằm trên lỗ."""
         best = None
+        for f in feats:
+            if any(abs(c_[0] - pt[0]) <= TOL and abs(c_[1] - pt[1]) <= TOL for c_ in f.get("ends", [])):
+                return f  # tâm cung ở đầu rãnh
         for f in feats:
             if abs(f["c"][0] - pt[0]) <= TOL and abs(f["c"][1] - pt[1]) <= TOL:
                 if best is None or max(f["w"], f["hh"]) > max(best["w"], best["hh"]):
@@ -8753,7 +9106,7 @@ def _plan_feature_position_moves(
             return best
         oa = 1 - ax
         for f in feats:
-            if abs(f["c"][ax] - pt[ax]) <= TOL and f["bb"][oa] - TOL <= pt[oa] <= f["bb"][oa + 2] + TOL:
+            if aligned(f, pt[ax], ax) and f["bb"][oa] - TOL <= pt[oa] <= f["bb"][oa + 2] + TOL:
                 if best is None or max(f["w"], f["hh"]) > max(best["w"], best["hh"]):
                     best = f
         if best is not None:
@@ -8761,7 +9114,7 @@ def _plan_feature_position_moves(
         # Chân đặt trên đường tâm lỗ nhưng cách lỗ một đoạn ngắn (đường dóng bắt đầu ngoài lỗ): lỗ gần nhất trên đường tâm
         for f in feats:
             slack = max(1.5 * max(f["w"], f["hh"]), 6.0)
-            if abs(f["c"][ax] - pt[ax]) <= TOL and f["bb"][oa] - slack <= pt[oa] <= f["bb"][oa + 2] + slack:
+            if aligned(f, pt[ax], ax) and f["bb"][oa] - slack <= pt[oa] <= f["bb"][oa + 2] + slack:
                 if best is None or abs(f["c"][oa] - pt[oa]) < abs(best["c"][oa] - pt[oa]) - 1e-9 or (
                         abs(abs(f["c"][oa] - pt[oa]) - abs(best["c"][oa] - pt[oa])) <= 1e-9
                         and max(f["w"], f["hh"]) > max(best["w"], best["hh"])):
@@ -8879,6 +9232,8 @@ def _plan_feature_position_moves(
         fa, fb = feat_at(a_pt, info["ax"]), feat_at(b_pt, info["ax"])
         if not fa and not fb:
             continue
+        if fa is fb:
+            continue  # hai chân ở hai đầu CÙNG một rãnh: chiều dài rãnh, không phải vị trí
         sym_pair = False
         if fa and fb and shared_foot(a_pt) != shared_foot(b_pt):
             f_pt, e_pt, feat = (b_pt, a_pt, fb) if shared_foot(a_pt) else (a_pt, b_pt, fa)
@@ -8986,7 +9341,8 @@ def _plan_feature_position_moves(
 
             for f in feats:  # cả lỗ đồng tâm (lỗ bậc, vòng ren...) cùng đi theo
                 if any(abs(f["c"][0] - c[0]) <= TOL and abs(f["c"][1] - c[1]) <= TOL for c in centers):
-                    bump(f["h"])
+                    for part_ in f.get("hs") or [f["h"]]:
+                        bump(part_)
                     feat_ax[f["h"]] = ax
             size = max(feat["w"], feat["hh"])
             for ln in msp.query("LINE"):  # dấu tâm / đường tâm ngắn của lỗ
@@ -8995,7 +9351,7 @@ def _plan_feature_position_moves(
                     mid = ((s0.x + s1.x) / 2, (s0.y + s1.y) / 2)
                     if math.hypot(s1.x - s0.x, s1.y - s0.y) > 2.5 * size + 10:
                         continue
-                    if any(abs(mid[ax] - f["c"][ax]) <= TOL and f["bb"][oa] - TOL <= mid[oa] <= f["bb"][oa + 2] + TOL for f in row):
+                    if any(aligned(f, mid[ax], ax) and f["bb"][oa] - TOL <= mid[oa] <= f["bb"][oa + 2] + TOL for f in row):
                         bump(str(ln.dxf.handle).upper())
                 except Exception:
                     continue
@@ -9034,14 +9390,14 @@ def _plan_feature_position_moves(
     def moved_by(pt: Tuple[float, float], dax: int) -> Optional[Tuple[float, float]]:
         for f, dv, max_ in moved_centers:
             c = f["c"]
-            if abs(c[0] - pt[0]) <= TOL and abs(c[1] - pt[1]) <= TOL:
+            if any(abs(c_[0] - pt[0]) <= TOL and abs(c_[1] - pt[1]) <= TOL for c_ in [c] + f.get("ends", [])):
                 return dv
             o = 1 - max_
             slack = max(1.5 * max(f["w"], f["hh"]), 6.0)
             if dax != max_ and abs(dv[dax]) > 1e-9:
                 # lỗ dời theo CẢ hai phương (đổi bước dọc và ngang cùng lúc): xét theo phương đo của kích thước
                 max_, o = dax, 1 - dax
-            if dax == max_ and abs(c[max_] - pt[max_]) <= TOL and f["bb"][o] - slack <= pt[o] <= f["bb"][o + 2] + slack:
+            if dax == max_ and aligned(f, pt[max_], max_) and f["bb"][o] - slack <= pt[o] <= f["bb"][o + 2] + slack:
                 return dv  # chân kích thước trên đường tâm lỗ (hình chiếu cạnh / đường dóng bắt đầu ngoài lỗ)
         # Chân "lơ lửng" (không nét hình nào ở đó) nằm trên đường tâm của HÀNG lỗ vừa dời, trong khoảng hàng lỗ trải ra:
         # kích thước ghi tới đường tâm hàng lỗ (kích thước dựng lại từ bản vẽ phần mềm khác hay gặp) -> đi theo hàng lỗ.
@@ -9060,6 +9416,8 @@ def _plan_feature_position_moves(
 
     verifs = list(edit_batch.get("dimension_verifications") or [])
     refresh = list(edit_batch.get("dimension_handles_to_refresh") or [])
+    left = _edits_left_after_hole_moves(doc, ues, handled, request_text)
+    recomputed: Set[str] = set()
     for dim in msp.query("DIMENSION"):
         h = str(dim.dxf.handle).upper()
         info = lin_dim(h)
@@ -9100,6 +9458,7 @@ def _plan_feature_position_moves(
             lf_d = 1.0
         before, after = before * lf_d, after * lf_d  # kiểm chứng theo số hiển thị (như kích thước khác)
         verifs.append({"handle": h, "before_measurement": round(before, 3), "expected_measurement": round(after, 3)})
+        recomputed.add(h)
         # Phép dời đã tự dựng lại kích thước. KHÔNG đưa vào danh sách làm mới: plugin sẽ neo lại chân kích thước vào
         # hình CŨ (bắt điểm trước khi sửa) và trả số đo về giá trị cũ.
         refresh = [r for r in refresh if str(r).upper() != h]
@@ -9108,7 +9467,17 @@ def _plan_feature_position_moves(
             if h in dim_handle_to_sheet and h not in extra_dim_to_sheet:
                 extra_dim_to_sheet[h] = dim_handle_to_sheet[h]
 
-    edit_batch["universal_dimension_edits"] = [ue for ue in ues if str(ue.get("target_dim_handle") or "").upper() not in handled]
+    if not left:
+        # Số đích cũ của kích thước kéo theo được tính cho phép KÉO GIÃN vừa bị thay bằng phép dời lỗ: không còn đúng
+        verifs = [v for v in verifs if str(v.get("handle") or "").upper() in recomputed]
+    else:
+        # Còn phép kéo giãn chạy chung: số đích của kích thước kéo theo chỉ tính riêng phần dời lỗ -> để bước rà soát đánh giá,
+        # không cho hủy cả lần sửa. Kích thước được lệnh sửa trực tiếp vẫn kiểm tra cứng.
+        direct = {str(u.get("target_dim_handle") or "").upper() for u in left} | set(handled)
+        soft = [v for v in verifs if str(v.get("handle") or "").upper() not in direct]
+        verifs = [v for v in verifs if str(v.get("handle") or "").upper() in direct]
+        edit_batch.setdefault("soft_dimension_verifications", []).extend(soft)
+    edit_batch["universal_dimension_edits"] = left
     edit_batch["isometric_stretches"] = list(edit_batch.get("isometric_stretches") or []) + iso_ops
     edit_batch["dimension_verifications"] = verifs
     edit_batch["dimension_handles_to_refresh"] = refresh
@@ -9992,6 +10361,336 @@ def _other_wall_gap(gap: float, t_old: float, ent_a: Any, ent_b: Any, ortho: Set
     return str(ent_a.dxf.handle).upper() in ortho or str(ent_b.dxf.handle).upper() in ortho
 
 
+def _adopt_coincident_outlines(doc: Any, msp: Any, edit_batch: Dict[str, Any]) -> int:
+    """Hình phóng to hay vẽ chồng hai nét: đường bao thấy và đường khuất đi trùng nhau ở đúng hai mép đang đo. Kéo một nét mà bỏ nét
+    kia thì đường bao đứng lại giữa hình. Nhận thêm nét có đỉnh trùng đỉnh hình đang sửa ở CẢ hai mép và không vượt ra ngoài hai mép."""
+    ues = [u for u in (edit_batch.get("universal_dimension_edits") or []) if isinstance(u, dict)]
+    taken = {str(h).upper() for u in ues for h in (u.get("scope_entity_handles") or [])}
+
+    def _verts(e: Any) -> List[Tuple[float, float]]:
+        if e.dxftype() == "LINE":
+            return [(float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y))]
+        return [(float(p[0]), float(p[1])) for p in e.get_points("xy")]
+    loose = None
+    added = 0
+    for u in ues:
+        d = doc.entitydb.get(str(u.get("target_dim_handle") or ""))
+        if u.get("concentric_center") or d is None or d.dxftype() != "DIMENSION" or (d.dxf.dimtype & 7) != 0:
+            continue
+        p, q = d.dxf.get("defpoint2"), d.dxf.get("defpoint3")
+        ang = float(d.dxf.get("angle", 0.0) or 0.0) % 180.0
+        if p is None or q is None or min(abs(ang), abs(ang - 90.0), abs(ang - 180.0)) > 0.1:
+            continue
+        ax = 1 if abs(ang - 90.0) <= 0.1 else 0
+        lo, hi = sorted((float((p.x, p.y)[ax]), float((q.x, q.y)[ax])))
+        if hi - lo < 1.0:
+            continue
+        edge: Set[Tuple[int, int, int]] = set()
+        for h in u.get("scope_entity_handles") or []:
+            e = doc.entitydb.get(str(h))
+            if e is None or e.dxftype() not in ("LINE", "LWPOLYLINE"):
+                continue
+            for v in _verts(e):
+                side = 0 if abs(v[ax] - lo) <= 0.05 else 1 if abs(v[ax] - hi) <= 0.05 else None
+                if side is not None:
+                    edge.add((side, round(v[0] * 10), round(v[1] * 10)))
+        if len({k[0] for k in edge}) < 2:
+            continue
+        if loose is None:
+            loose = [(str(e.dxf.handle), _verts(e)) for e in msp.query("LINE LWPOLYLINE") if str(e.dxf.handle).upper() not in taken]
+        for h, vs in loose:
+            if h.upper() in taken or len(vs) < 2 or any(v[ax] < lo - 0.05 or v[ax] > hi + 0.05 for v in vs):
+                continue
+            sides = {side for v in vs for side in (0, 1) if any(
+                (side, round(v[0] * 10) + i, round(v[1] * 10) + j) in edge for i in (-1, 0, 1) for j in (-1, 0, 1))}
+            if len(sides) == 2:
+                # Kèm chi tiết nằm gọn trong đường bao đó (lỗ khoét, bậc) để không bị bỏ lại giữa hình
+                lo_c, hi_c = min(v[1 - ax] for v in vs), max(v[1 - ax] for v in vs)
+                pad_c = max(0.05, 0.01 * (hi_c - lo_c))  # nét cắt theo vòng tròn phóng to: đầu nét nhô ra khỏi đường bao một chút
+                lo_c, hi_c = lo_c - pad_c, hi_c + pad_c
+                inside = [g for g, ws in loose if g != h and g.upper() not in taken and ws
+                          and all(lo - 0.05 <= w[ax] <= hi + 0.05 and lo_c <= w[1 - ax] <= hi_c for w in ws)] if len(vs) >= 3 else []
+                for g in [h] + inside:
+                    u.setdefault("scope_entity_handles", []).append(g)
+                    taken.add(g.upper())
+                added += 1
+    return added
+
+
+def _merge_echo_neighbour_edits(doc: Any, edit_batch: Dict[str, Any], request_text: Optional[str]) -> int:
+    """Đoạn KẾ BÊN trong chuỗi (chung một chân, không chứa đoạn được yêu cầu) bị thêm lệnh dài ra đúng bằng lượng thay đổi: đoạn đó chỉ
+    phải dời đi, không dài thêm. Bỏ lệnh lặp, chuyển phạm vi hình của nó cho lệnh chính khi nó nằm ở phía được dời."""
+    from backend.services.cad_chat_service import _extract_pairs
+    ues = [u for u in (edit_batch.get("universal_dimension_edits") or []) if isinstance(u, dict)]
+    pairs = [(float(p["old"]), float(p["new"])) for p in _extract_pairs(request_text or "")]
+    if len(ues) < 2 or not pairs:
+        return 0
+    info: Dict[int, Tuple[int, float, float, float, float, bool]] = {}  # trục, chân 1, chân 2, số cũ, lượng đổi, được yêu cầu
+    for u in ues:
+        d = doc.entitydb.get(str(u.get("target_dim_handle") or ""))
+        if d is None or d.dxftype() != "DIMENSION" or (d.dxf.dimtype & 7) != 0 or u.get("new_measurement") is None or u.get("concentric_center"):
+            continue
+        p, q = d.dxf.get("defpoint2"), d.dxf.get("defpoint3")
+        ang = float(d.dxf.get("angle", 0.0) or 0.0) % 180.0
+        if p is None or q is None or min(ang, abs(ang - 90.0), 180.0 - ang) > 0.1:
+            continue
+        ax = 1 if abs(ang - 90.0) <= 0.1 else 0
+        a, b = float((p.x, p.y)[ax]), float((q.x, q.y)[ax])
+        new = float(u["new_measurement"])
+        lf = 1.0
+        try:
+            lf = abs(float(d.get_dim_style_override().get("dimlfac", 1.0) or 1.0)) if hasattr(d, "get_dim_style_override") else abs(float(d.override().get("dimlfac", 1.0) or 1.0))
+        except Exception:
+            pass
+        old = abs(b - a) * lf
+        info[id(u)] = (ax, a, b, old, new - old, any(abs(old - o) <= max(0.06, 0.001 * o) and abs(new - n) <= 0.06 for o, n in pairs))
+    gone: Set[int] = set()
+    for r in ues:
+        ir = info.get(id(r))
+        if ir is None or not ir[5]:
+            continue
+        lo, hi = sorted(ir[1:3])
+        for n in ues:
+            i_n = info.get(id(n))
+            if i_n is None or i_n[5] or id(n) in gone or i_n[0] != ir[0] or abs(i_n[4] - ir[4]) > 0.05 or abs(ir[4]) < 0.05:
+                continue
+            nlo, nhi = sorted(i_n[1:3])
+            right, left = abs(nlo - hi) <= 0.05, abs(nhi - lo) <= 0.05
+            if not (right or left):
+                continue
+            mode = str(r.get("anchor_mode") or "center").lower()
+            fixed = ir[1] if mode == "xline1" else ir[2] if mode == "xline2" else None
+            if fixed is None:
+                continue
+            if (right and abs(fixed - lo) <= 0.05) or (left and abs(fixed - hi) <= 0.05):
+                have = {str(h).upper() for h in r.get("scope_entity_handles") or []}
+                r["scope_entity_handles"] = list(r.get("scope_entity_handles") or []) + [
+                    h for h in n.get("scope_entity_handles") or [] if str(h).upper() not in have]
+            gone.add(id(n))
+    if gone:
+        dead = {str(u.get("target_dim_handle") or "").upper() for u in ues if id(u) in gone}
+        edit_batch["universal_dimension_edits"] = [u for u in ues if id(u) not in gone]
+        for key in ("dimension_verifications", "soft_dimension_verifications"):
+            if edit_batch.get(key):
+                edit_batch[key] = [v for v in edit_batch[key] if not (isinstance(v, dict) and str(v.get("handle") or "").upper() in dead)]
+        logger.info("Dropped %d neighbour edits that only repeated the requested change", len(gone))
+    return len(gone)
+
+
+def _round_shapes(msp: Any) -> List[Tuple[str, float, float, float]]:
+    """[(handle, cx, cy, r)] các hình tròn, kể cả hình tròn vẽ bằng nhiều đoạn thẳng ngắn (bản vẽ xuất từ phần mềm khác)."""
+    out: List[Tuple[str, float, float, float]] = []
+    for e in msp.query("CIRCLE LWPOLYLINE"):
+        if e.dxftype() == "CIRCLE":
+            out.append((str(e.dxf.handle).upper(), float(e.dxf.center.x), float(e.dxf.center.y), float(e.dxf.radius)))
+            continue
+        pts = [(float(p[0]), float(p[1])) for p in e.get_points("xyb") if abs(float(p[2])) <= 1e-9]
+        if len(pts) < 12 or len(pts) != len(e) or not (e.closed or math.dist(pts[0], pts[-1]) <= 1e-4):
+            continue
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        r, c = (w + h) / 4.0, ((max(xs) + min(xs)) / 2.0, (max(ys) + min(ys)) / 2.0)
+        if r > 1e-6 and abs(w - h) <= 0.01 * r and all(abs(math.dist(p, c) - r) <= 0.01 * r for p in pts):
+            out.append((str(e.dxf.handle).upper(), c[0], c[1], r))
+    return out
+
+
+def _pair_round_shape_dims(doc: Any, msp: Any, edit_batch: Dict[str, Any]) -> int:
+    """Vòng tròn ghi đường kính cả theo phương ngang lẫn phương đứng: đổi một số thì số kia của CÙNG vòng tròn cũng phải đổi. Thêm
+    lệnh sửa cho số còn lại, phạm vi là các nét đang được sửa nằm trong vòng tròn đó."""
+    ues = [u for u in (edit_batch.get("universal_dimension_edits") or []) if isinstance(u, dict)]
+    if not ues:
+        return 0
+
+    def _linear(d: Any) -> Optional[Tuple[int, float, float, float, float]]:
+        """(trục, đầu, cuối, toạ độ hai chân trên trục kia)"""
+        if d is None or d.dxftype() != "DIMENSION" or (d.dxf.dimtype & 7) not in (0, 1):
+            return None
+        p, q = d.dxf.get("defpoint2"), d.dxf.get("defpoint3")
+        if p is None or q is None:
+            return None
+        if (d.dxf.dimtype & 7) == 1:
+            ax = 0 if abs(p.y - q.y) <= 1e-3 else 1 if abs(p.x - q.x) <= 1e-3 else None
+        else:
+            ang = float(d.dxf.get("angle", 0.0) or 0.0) % 180.0
+            ax = 1 if abs(ang - 90.0) <= 0.1 else 0 if min(ang, 180.0 - ang) <= 0.1 else None
+        if ax is None:
+            return None
+        lo, hi = sorted(((p.x, p.y)[ax], (q.x, q.y)[ax]))
+        return ax, float(lo), float(hi), float((p.x, p.y)[1 - ax]), float((q.x, q.y)[1 - ax])
+
+    rounds = _round_shapes(msp)
+    dims = [(str(d.dxf.handle).upper(), d, _linear(d)) for d in msp.query("DIMENSION")]
+    edited = {str(u.get("target_dim_handle") or "").upper() for u in ues}
+
+    def _spans(l: Tuple[int, float, float, float, float], c: Tuple[str, float, float, float]) -> bool:
+        ax, lo, hi, o1, o2 = l
+        _, cx, cy, r = c
+        tol, mid, off = max(0.02, 0.01 * r), (cx, cy)[ax], (cx, cy)[1 - ax]
+        return abs(hi - lo - 2 * r) <= tol and abs((lo + hi) / 2.0 - mid) <= tol and min(abs(o1 - off), abs(o2 - off)) <= 1.6 * r
+
+    added = 0
+    for u in list(ues):
+        l = _linear(doc.entitydb.get(str(u.get("target_dim_handle") or "")))
+        if l is None or l[2] - l[1] < 1e-3 or u.get("new_measurement") is None:
+            continue
+        scope = [str(h) for h in u.get("scope_entity_handles") or []]
+        in_scope = {h.upper() for h in scope}
+        # Vòng tròn đang được sửa mà bề rộng theo phương này đúng bằng số đo (kể cả số ghi ở hình chiếu gióng thẳng phía trên)
+        discs = [c for c in rounds if c[0] in in_scope and abs(2 * c[3] - (l[2] - l[1])) <= max(0.02, 0.01 * c[3])
+                 and abs((c[1], c[2])[l[0]] - (l[1] + l[2]) / 2.0) <= max(0.02, 0.01 * c[3])]
+        for c in discs:
+            for h, d, m in dims:
+                if h in edited or m is None or not _spans(m, c):
+                    continue
+                r_out = c[3] * 1.01 + 0.02
+                inside = []
+                for g in scope:
+                    e = doc.entitydb.get(g)
+                    if e is None or e.dxftype() == "DIMENSION":
+                        continue
+                    b = _dxf_entity_bbox(e, doc)
+                    if b and b[0] >= c[1] - r_out and b[2] <= c[1] + r_out and b[1] >= c[2] - r_out and b[3] <= c[2] + r_out:
+                        inside.append(g)
+                edit_batch["universal_dimension_edits"].append({
+                    "target_dim_handle": h, "new_measurement": u["new_measurement"], "anchor_mode": "center", "anchor_point": None,
+                    "scope_entity_handles": inside or [c[0]], "symmetric": True,
+                    "cut_zone_tolerance": u.get("cut_zone_tolerance", 3.0), "disable_island_filter": True,
+                })
+                edited.add(h)
+                added += 1
+    if added:
+        logger.info("Round shapes: %d matching diameter dimensions edited together", added)
+    return added
+
+
+def _drop_edits_on_discarded_sheets(doc: Any, edit_batch: Dict[str, Any], cancelled: List[Tuple[float, float, float, float]],
+                                    sheet_list: Optional[List[Dict[str, Any]]]) -> int:
+    """Tờ bị gạch bỏ giữ nguyên hiện trạng: kích thước chỉ nằm trên tờ đó (không thuộc tờ còn hiệu lực nào) thì không sửa. Sửa nửa
+    vời ở đó làm hình bị hở vì các bước đồng bộ khác đều bỏ qua tờ này."""
+    ues = list(edit_batch.get("universal_dimension_edits") or [])
+    if not ues or not cancelled:
+        return 0
+
+    def _crossed_out(b: Any) -> bool:
+        area = max((float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])), 1e-6)
+        return any(max(0.0, min(b[2], c[2]) - max(b[0], c[0])) * max(0.0, min(b[3], c[3]) - max(b[1], c[1])) / area >= 0.7
+                   for c in cancelled)
+    live = [s["bbox"] for s in (sheet_list or [])
+            if isinstance(s, dict) and s.get("bbox") and len(s["bbox"]) >= 4 and not _crossed_out(s["bbox"])]
+
+    def _dead(handle: Any) -> bool:
+        ent = doc.entitydb.get(str(handle or "").split("#", 1)[0].upper())
+        p = (ent.dxf.get("text_midpoint") or ent.dxf.get("defpoint")) if ent is not None and ent.dxftype() == "DIMENSION" else None
+        if p is None:
+            return False
+
+        def _in(b: Any) -> bool:
+            return float(b[0]) <= p.x <= float(b[2]) and float(b[1]) <= p.y <= float(b[3])
+        return any(_in(b) for b in cancelled) and not any(_in(b) for b in live)
+    kept = [u for u in ues if not _dead(u.get("target_dim_handle"))]
+    if not live or not kept or len(kept) == len(ues):
+        return 0
+    edit_batch["universal_dimension_edits"] = kept
+    for key in ("dimension_verifications", "soft_dimension_verifications"):
+        if edit_batch.get(key):
+            edit_batch[key] = [v for v in edit_batch[key] if not (isinstance(v, dict) and _dead(v.get("handle")))]
+    return len(ues) - len(kept)
+
+
+def _drop_repeating_pattern_skins(ops: List[Dict[str, Any]], all_skin: List[Tuple[Any, Tuple[float, float, float, float]]],
+                                  t_old: float) -> List[Dict[str, Any]]:
+    """Ren vít, khía núm vặn, gân tản nhiệt: nhiều nét song song lặp lại sát nhau, khoảng cách tình cờ bằng độ dày tấm. Tấm thật
+    chỉ có vài nét kề (hai mặt, thêm tấm chồng). Bỏ các cặp nằm trong cụm nét lặp, kể cả nét ngắn lẻ của chính chi tiết đó."""
+    if not ops:
+        return ops
+    import numpy as np
+    reach = 4.0 * t_old
+    boxes = np.array([bb for _, bb in all_skin], dtype=float).reshape(-1, 4)
+    where = {str(e.dxf.handle).upper(): k for k, (e, _) in enumerate(all_skin)}
+    cache: Dict[int, Tuple[List[Tuple[float, float]], float]] = {}
+
+    def _curve(k: int) -> Tuple[List[Tuple[float, float]], float]:
+        if k not in cache:
+            try:
+                pts = _curve_samples(all_skin[k][0], max(1.0, t_old))
+            except Exception:
+                pts = []
+            cache[k] = (pts, sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:])))
+        return cache[k]
+
+    def _pose(pts: List[Tuple[float, float]]) -> Tuple[Tuple[float, float], float]:
+        p, q = pts[0], pts[-1]
+        return ((p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5), math.degrees(math.atan2(q[1] - p[1], q[0] - p[0])) % 180.0
+
+    def near_idx(b: Any, r: float) -> Any:
+        return np.nonzero((boxes[:, 0] - r <= b[2]) & (b[0] - r <= boxes[:, 2]) & (boxes[:, 1] - r <= b[3]) & (b[1] - r <= boxes[:, 3]))[0]
+
+    crowded: List[List[float]] = []
+    for o in ops:
+        k = where.get(str(o["handle"]).upper())
+        if k is None:
+            continue
+        pts, length = _curve(k)
+        if len(pts) < 2 or length <= 0:
+            continue
+        b = boxes[k]
+        near = near_idx(b, reach)
+        core = pts[len(pts) // 8: max(len(pts) // 8 + 1, 7 * len(pts) // 8)]
+        core = core[:: max(1, len(core) // 12)]
+        n = 0
+        for m in near:
+            m = int(m)
+            if m == k:
+                continue
+            p2, l2 = _curve(m)
+            if len(p2) < 2 or not 0.5 <= l2 / length <= 2.0:
+                continue
+            g = [_dist_to_polyline(q, p2) for q in core]
+            if max(g) <= reach and max(g) - min(g) <= 0.35 * t_old + 0.1 * max(g):
+                n += 1
+                if n >= 7:  # 6 nét ngoài chính cặp đang xét
+                    break
+        if n < 7:
+            # Khía toả tròn: không song song hẳn nên không cách đều, nhưng vẫn là nhiều nét dài bằng nhau, gần cùng hướng, sát nhau
+            mid, ang = _pose(pts)
+            near_r = min(8.0 * t_old, length)
+            n = 0
+            for m in near_idx(b, near_r):
+                p2, l2 = _curve(int(m))
+                if int(m) == k or len(p2) < 2 or not 0.7 <= l2 / length <= 1.4:
+                    continue
+                mid2, ang2 = _pose(p2)
+                turn = abs(ang - ang2)
+                if math.hypot(mid[0] - mid2[0], mid[1] - mid2[1]) <= near_r and min(turn, 180.0 - turn) <= 12.0:
+                    n += 1
+        if n >= 7:
+            crowded.append([float(v) for v in b])
+    if not crowded:
+        return ops
+    pad = 2.0 * reach
+    merged = True
+    while merged:
+        merged = False
+        out: List[List[float]] = []
+        for b in crowded:
+            hit = next((c for c in out if b[0] - pad <= c[2] and c[0] - pad <= b[2] and b[1] - pad <= c[3] and c[1] - pad <= b[3]), None)
+            if hit is None:
+                out.append(list(b))
+            else:
+                hit[0], hit[1], hit[2], hit[3] = min(hit[0], b[0]), min(hit[1], b[1]), max(hit[2], b[2]), max(hit[3], b[3])
+                merged = True
+        crowded = out
+
+    def _in_pattern(o: Dict[str, Any]) -> bool:
+        k = where.get(str(o["handle"]).upper())
+        if k is None:
+            return False
+        b = boxes[k]
+        return any(c[0] - reach <= b[0] and b[2] <= c[2] + reach and c[1] - reach <= b[1] and b[3] <= c[3] + reach for c in crowded)
+    return [o for o in ops if o.get("_thick") or not _in_pattern(o)]
+
+
 def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], sheet_list: Optional[List[Dict[str, Any]]],
                                 request_text: str = "") -> None:
     """Đổi độ dày tấm thể hiện bằng NÉT ĐÔI song song (mặt trong / mặt ngoài) trên mọi hình chiếu, kể cả chỗ không ghi số.
@@ -10342,6 +11041,7 @@ def _plan_sheet_thickness_skins(doc: Any, msp: Any, edit_batch: Dict[str, Any], 
             })
             drop_ue_dims.update(thick_here)
 
+    ops = _drop_repeating_pattern_skins(ops, all_skin, t_old)
     # Lượt 3: CÙNG CHI TIẾT vẽ lại ở tờ khác không ghi số độ dày (bản vẽ lắp/hàn), kể cả nằm TRONG BLOCK -> nhận ra bằng
     # hình dạng: cặp nét có chiều dài trùng cặp vừa đổi và cách nhau đúng độ dày cũ.
     try:
@@ -10564,6 +11264,33 @@ def _plan_iso_closed_body_stretch(
     return ops
 
 
+_ISO_LEG_WORDS = re.compile(r"\b(cao|chan|tru|dung|height|leg)\b")
+_ISO_FLAT_WORDS = re.compile(r"\b(rong|duong kinh|ban kinh|phi|tam lo|do day|tam de|width|diameter|radius)\b")
+
+
+def _iso_leg_intent(request_text: str) -> Optional[bool]:
+    """Yêu cầu nói về chiều cao / chân đứng (True), về kích thước nằm ngang hay lỗ (False), hoặc không rõ (None)."""
+    t = _norm_vn(request_text or "")
+    if _ISO_LEG_WORDS.search(t):
+        return True
+    return False if _ISO_FLAT_WORDS.search(t) else None
+
+
+def _iso_column_height(lines: List[Tuple[float, float, float, float]], x0: float, x1: float, lo: float, hi: float) -> float:
+    """Chiều cao cả cột chân trong hình 3D: nối tiếp các đoạn đứng cách nhau một vòng đai / tấm chặn. lines: (x thấp, x cao, y thấp,
+    y cao). Đoạn sau phải bắt đầu gần chỗ đoạn trước kết thúc, để chân trước và chân sau chồng hình không bị cộng dồn."""
+    segs = [(a, b) for sx0, sx1, a, b in lines if x0 - 14.0 <= sx0 and sx1 <= x1 + 14.0]
+    grown = True
+    while grown:
+        grown = False
+        for a, b in segs:
+            if abs(a - hi) <= 20.0 and b > hi + 1e-6:
+                hi, grown = b, True
+            if abs(b - lo) <= 20.0 and a < lo - 1e-6:
+                lo, grown = a, True
+    return hi - lo
+
+
 def _plan_isometric_stretches_across_sheets(
     doc: Any,
     msp: Any,
@@ -10572,6 +11299,7 @@ def _plan_isometric_stretches_across_sheets(
     edit_batch: Dict[str, Any],
     extra_dim_to_sheet: Dict[str, Dict[str, Any]],
     extra_txt_to_sheet: Dict[str, Dict[str, Any]],
+    request_text: str = "",
 ) -> List[Dict[str, Any]]:
     """Tự động phát hiện và co giãn các hình chiếu 3D Isometric (chân đứng Z->Y hoặc chi tiết xiên ~30°) đồng bộ với hình 2D."""
     import math
@@ -10613,6 +11341,15 @@ def _plan_isometric_stretches_across_sheets(
     # Đường kính vành đổi (988 -> 800) chỉ làm hình 3D nhỏ lại theo phương ngang: không được kéo ngắn chân đứng 141 mm
     ring_dims = {str(ue.get("target_dim_handle") or "").upper() for ue in (edit_batch.get("universal_dimension_edits") or []) if ue.get("concentric_center")}
     ring_olds = [float(d["measurement"]) for r_ in sheet_records for d in (r_.get("dims") or []) if str(d.get("handle") or "").upper() in ring_dims]
+    # Thanh giằng, la, vòng ngoài đổi CÙNG lượng với vành (983 -> 795 theo 988 -> 800) hoặc nửa lượng đó cũng chỉ là phương ngang
+    leg_intent = _iso_leg_intent(request_text)
+    ring_new = {str(ue.get("target_dim_handle") or "").upper(): float(ue.get("new_measurement") or 0.0)
+                for ue in (edit_batch.get("universal_dimension_edits") or []) if ue.get("concentric_center")}
+    ring_deltas = {round(ring_new[h] - float(d["measurement"]), 3) for r_ in sheet_records for d in (r_.get("dims") or [])
+                   for h in [str(d.get("handle") or "").upper()] if h in ring_new}
+
+    def _ring_driven(dv: float) -> bool:
+        return leg_intent is not True and any(abs(dv - k * rd_) <= 0.15 for rd_ in ring_deltas for k in (1.0, 0.5))
 
     for rec in sheet_records:
         sh = rec["sheet"]
@@ -10648,7 +11385,7 @@ def _plan_isometric_stretches_across_sheets(
                     continue
                 if d_obj:
                     dv = float(ue.get("new_measurement") or 0.0) - float(d_obj["measurement"])
-                    if abs(dv) >= 0.5:
+                    if abs(dv) >= 0.5 and not (_ring_driven(dv) and d_obj.get("orientation") != "Vertical"):
                         sheet_rules.append((float(d_obj["measurement"]), dv))
         # 2) Từ text_updates trên tờ này (so với all_rules)
         for tu in txt_updates_by_sheet.get(sid, []):
@@ -10658,7 +11395,7 @@ def _plan_isometric_stretches_across_sheets(
             new_nums = set(_nums_in_text(new_t))
             for r in all_rules:
                 ro, rn, rd = float(r["old"]), float(r["new"]), float(r["delta"])
-                if abs(rd) < 0.5 or any(abs(ro - rv) <= 1.0 for rv in ring_olds):
+                if abs(rd) < 0.5 or _ring_driven(rd) or any(abs(ro - rv) <= 1.0 for rv in ring_olds):
                     continue
                 if any(abs(x - ro) < 0.4 for x in old_nums) and any(abs(x - rn) < 0.4 for x in new_nums):
                     sheet_rules.append((ro, rd))
@@ -10750,6 +11487,18 @@ def _plan_isometric_stretches_across_sheets(
                 if top_r == 0 and bot_r == 0:
                     continue
                 valid_legs.append((g, gx0, gx1, gy0, gy1, ymid, top_r > bot_r))
+
+            if len(valid_legs) >= 2 and leg_intent is not True:
+                # Số bị đổi phải là chiều dài của chính chân đứng (hình 3D co ~0.82 hoặc giữ đủ 1.0). Bề rộng, đường kính, chiều
+                # dài thanh nằm ngang thì chân giữ nguyên: kéo chân sẽ tách nó khỏi thanh giằng và mặt bàn.
+                uprights = []
+                for _, ent, bb in sheet_ents:
+                    if ent.dxftype() == "LINE" and bb[3] - bb[1] >= 8.0 and bb[2] - bb[0] <= 0.18 * (bb[3] - bb[1]):
+                        uprights.append((bb[0], bb[2], bb[1], bb[3]))
+                cols = sorted(_iso_column_height(uprights, v[1], v[2], v[3], v[4]) for v in valid_legs)
+                ratio = cols[len(cols) // 2] / max(1.0, main_old)
+                if leg_intent is False or not (0.68 <= ratio <= 0.92 or 0.94 <= ratio <= 1.08):
+                    continue
 
             if len(valid_legs) >= 2:
                 all_leg_lens = [x[5] for g, *_ in valid_legs for x in g if x[5] >= 150.0]

@@ -25,6 +25,10 @@ namespace AIDWGEditor.DimensionEngine.Geometry
         [JsonPropertyName("concentric_center")]
         public double[]? ConcentricCenter { get; set; }
 
+        /// <summary>Cung cùng bán kính, cùng góc ở hình khác: cùng thanh uốn vẽ lại, uốn theo.</summary>
+        [JsonPropertyName("bow_twin_handles")]
+        public List<string>? BowTwinHandles { get; set; }
+
         [JsonPropertyName("scope_entity_handles")]
         public List<string> ScopeEntityHandles { get; set; } = new();
 
@@ -485,7 +489,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
 
             // 2a'. Kích thước đo khẩu độ của thanh uốn cong (hai chân nằm ở hai đầu một chuỗi cung): uốn lại cung cho mở rộng đều
             // hai bên, giữ chiều sâu cung và bề dày thanh. Cắt - dời như hình thẳng sẽ làm cung gãy / dày lên một phía.
-            if (TryApplyBowSpanChange(db, tr, p1, p2, axis, deltaTotal, edit.TargetDimHandle, targetDim, scopeEntities, modifiedIds, summary, batchState))
+            if (TryApplyBowSpanChange(db, tr, p1, p2, axis, deltaTotal, edit.TargetDimHandle, targetDim, scopeEntities, modifiedIds, summary, batchState, edit.BowTwinHandles))
             {
                 return;
             }
@@ -1263,7 +1267,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
         private static bool TryApplyBowSpanChange(
             Database db, Transaction tr, Point3d p1, Point3d p2, Vector3d axis, double deltaTotal,
             string targetHandle, Dimension targetDim, List<Entity> scope, HashSet<ObjectId> modifiedIds, List<ChangeSummaryEntry>? summary,
-            ConcentricBatchState? batchState)
+            ConcentricBatchState? batchState, List<string>? twinHandles = null)
         {
             const double joinTol = 0.06;
             var perp = new Vector3d(-axis.Y, axis.X, 0);
@@ -1589,6 +1593,67 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 BeforeValue = $"{span:F2}mm",
                 AfterValue = $"{span + deltaTotal:F2}mm ({olds.Count} arcs)"
             });
+
+            // Cùng thanh uốn vẽ lại ở hình lắp ráp (dời nguyên hình, không xoay): đủ cả chuỗi cung ngoài thì uốn y hệt. Kích thước ở
+            // hình đó không đụng tới: bước neo lại chân kích thước sẽ đưa chúng theo hình mới.
+            var pool = new List<Arc>();
+            foreach (string h in twinHandles ?? new List<string>())
+            {
+                if (!long.TryParse(h, System.Globalization.NumberStyles.HexNumber, null, out long hv)) continue;
+                if (!db.TryGetObjectId(new Handle(hv), out ObjectId tid) || tid.IsErased || modifiedIds.Contains(tid)) continue;
+                if (tr.GetObject(tid, OpenMode.ForRead) is Arc ta && ta.Normal.Z > 0.99) pool.Add(ta);
+            }
+            var lead = olds.Take(outer.Count).OrderByDescending(o => o.S.DistanceTo(o.E)).First();
+            var srcEnds = ends.ToList();
+            bool Near(Point3d a, Point3d b, double tol) => Math.Abs(a.X - b.X) <= tol && Math.Abs(a.Y - b.Y) <= tol;
+            foreach (var first in pool.Where(t => Math.Abs(t.Radius - lead.R) <= 0.05).ToList())
+            {
+                if (modifiedIds.Contains(first.ObjectId)) continue;
+                var move = new Vector3d(first.Center.X - lead.C.X, first.Center.Y - lead.C.Y, 0);
+                var set = new List<(Arc Twin, (Arc Arc, Point3d C, double R, Point3d S, Point3d E, double H) Src)>();
+                bool whole = true;
+                for (int i = 0; i < olds.Count; i++)
+                {
+                    var o = olds[i];
+                    double tol = i < outer.Count ? 0.3 : 0.15 * span;   // cung trong có thể bị chi tiết khác che bớt đầu
+                    var mate = pool.FirstOrDefault(t => !modifiedIds.Contains(t.ObjectId) && Math.Abs(t.Radius - o.R) <= 0.05
+                        && Near(t.Center, o.C + move, 0.3) && Near(t.StartPoint, o.S + move, tol) && Near(t.EndPoint, o.E + move, tol)
+                        && !set.Any(x => x.Twin.ObjectId == t.ObjectId));
+                    if (mate != null) set.Add((mate, o));
+                    else if (i < outer.Count) { whole = false; break; }
+                }
+                if (!whole) continue;
+                double tcx = cx + Ax(new Point3d(move.X, move.Y, 0));
+                foreach (var (twin, o) in set)
+                {
+                    var (sc, nr) = news[o.Arc.ObjectId];
+                    var nc = sc + move;
+                    Point3d NewEnd(Point3d e)
+                    {
+                        foreach (var (od, nw) in srcEnds) if (Near(e, od + move, 0.3)) return nw + move;
+                        double a = Ax(e), side = Math.Sign(a - tcx), dq = Pq(e) - Pq(nc);
+                        if (Math.Abs(a - tcx) >= 0.5 * o.H && Math.Abs(dq) < nr) return At(Ax(nc) + side * Math.Sqrt(nr * nr - dq * dq), Pq(e));
+                        var g = At(tcx + (a - tcx) * (o.H + s) / o.H, Pq(e));
+                        return nc + (g - new Point3d(nc.X, nc.Y, 0)).GetNormal() * nr;
+                    }
+                    Point3d ns = NewEnd(twin.StartPoint), ne = NewEnd(twin.EndPoint);
+                    twin.UpgradeOpen();
+                    twin.Center = new Point3d(nc.X, nc.Y, twin.Center.Z);
+                    twin.Radius = nr;
+                    twin.StartAngle = Math.Atan2(ns.Y - nc.Y, ns.X - nc.X);
+                    twin.EndAngle = Math.Atan2(ne.Y - nc.Y, ne.X - nc.X);
+                    twin.RecordGraphicsModified(true);
+                    modifiedIds.Add(twin.ObjectId);
+                }
+                summary?.Add(new ChangeSummaryEntry
+                {
+                    EntityHandle = first.Handle.ToString(),
+                    EntityType = "PartReplica",
+                    ChangeType = "Same-part bow synchronized",
+                    BeforeValue = $"{span:F2}mm",
+                    AfterValue = $"{span + deltaTotal:F2}mm ({set.Count} arcs)"
+                });
+            }
             return true;
         }
 

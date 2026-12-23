@@ -28,6 +28,20 @@ def _fmt(v: float) -> str:
     return f"{v:g}"
 
 
+def _replica_corners(folder: Path, plan_id: Any, before_path: Any, base_id: Any) -> List[Any]:
+    """Đỉnh (trước khi sửa) của các nét được chép theo hình nguồn vì là cùng một chi tiết."""
+    import json
+
+    try:
+        plan = json.loads((folder / "change-plans" / f"{plan_id}.json").read_text(encoding="utf-8"))
+        ends = _line_ends(before_path, folder, base_id[:12] if base_id else "original")
+    except Exception:
+        return []
+    return [p for r in ((plan.get("autocad_edit_batch") or {}).get("part_replicas") or [])
+            if str(r.get("owner") or "").upper() == "*MODEL_SPACE"
+            for pair in r.get("pairs") or [] for p in ends.get(str(pair[1]).upper()) or []]
+
+
 def _dims(path: Path) -> Dict[str, Dict[str, Any]]:
     """handle -> {measure, shown (số đang hiện trên bản vẽ), overridden}."""
     import ezdxf
@@ -121,6 +135,86 @@ def _cache_dims(path: Path, folder: Path, tag: str) -> Dict[str, Dict[str, Any]]
     except Exception:
         pass
     return dims
+
+
+def _line_ends(path: Path, folder: Path, tag: str) -> Dict[str, List[List[float]]]:
+    """Đầu mút của mọi nét thẳng / cung / đường gấp khúc trong Model (nhớ đệm theo bản sửa)."""
+    cache = folder / f"review-ends-v1-{tag}.json"
+    st = path.stat()
+    sig = [st.st_mtime_ns, st.st_size]
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if saved.get("sig") == sig:
+            return saved["ends"]
+    except Exception:
+        pass
+    import ezdxf
+    ends: Dict[str, List[List[float]]] = {}
+    for e in ezdxf.readfile(str(path)).modelspace().query("LINE ARC LWPOLYLINE"):
+        try:
+            if e.dxftype() == "LINE":
+                pts = [(e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y)]
+            elif e.dxftype() == "ARC":
+                pts = [(p.x, p.y) for p in (e.start_point, e.end_point)]
+            else:
+                pts = [(p[0], p[1]) for p in e.get_points("xy")]
+        except Exception:
+            continue
+        if 2 <= len(pts) <= 400:
+            ends[str(e.dxf.handle).upper()] = [[round(float(x), 4), round(float(y), 4)] for x, y in pts]
+    try:
+        cache.write_text(json.dumps({"sig": sig, "ends": ends}), encoding="utf-8")
+    except Exception:
+        pass
+    return ends
+
+
+def _torn_joints(before: Dict[str, List[List[float]]], after: Dict[str, List[List[float]]]) -> List[Tuple[str, str, float]]:
+    """Nét từng nối nhau mà sau khi sửa bị hở: ở điểm nối có nét đã dời, còn đúng một nét bị bỏ lại. Hai nét đứng yên trở lên
+    là đường bao của chi tiết khác, vẫn khép kín -> không phải hở."""
+    def dist(p: List[float], q: List[float]) -> float:
+        return ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+
+    def on_line(p: List[float], a: List[float], b: List[float]) -> bool:
+        ln = dist(a, b)
+        return ln > 1e-6 and dist(p, a) + dist(p, b) - ln <= 1e-4 * ln + 1e-3
+
+    after = dict(after)
+    for h, pts in before.items():
+        new = after.get(h) or []
+        if len(pts) == 2 and len(new) == 2 and dist(pts[0], new[1]) + dist(pts[1], new[0]) < dist(pts[0], new[0]) + dist(pts[1], new[1]):
+            after[h] = [new[1], new[0]]  # nét vẽ lại theo chiều ngược, đầu nét không dời
+    cell = 0.05
+    grid: Dict[Tuple[int, int], List[Tuple[str, int]]] = {}
+    for h, pts in before.items():
+        if len(after.get(h) or ()) == len(pts):
+            for i, p in enumerate(pts):
+                grid.setdefault((int(p[0] // cell), int(p[1] // cell)), []).append((h, i))
+    added = [(u, v) for h, pts in after.items() if h not in before for u, v in zip(pts, pts[1:])]
+    out: Dict[Tuple[str, str], float] = {}
+    for h, pts in before.items():
+        new = after.get(h)
+        if len(new or ()) != len(pts):
+            continue
+        for i, p in enumerate(pts):
+            if dist(p, new[i]) < 0.05:
+                continue
+            kx, ky = int(p[0] // cell), int(p[1] // cell)
+            near = {(g, j) for x in (kx - 1, kx, kx + 1) for y in (ky - 1, ky, ky + 1) for g, j in grid.get((x, y), ())
+                    if g != h and dist(before[g][j], p) <= 0.03}
+            still = {g: j for g, j in near if dist(before[g][j], after[g][j]) < 0.02}
+            # Đường bảng sửa đổi dài thêm để chứa DÒNG MỚI (có nét mới vẽ ở đầu mới): dòng cũ đứng yên là đúng
+            grown_table = any(on_line(p, u, v) for u, v in zip(new, new[1:])) and any(
+                on_line(new[i], u, v) or dist(new[i], u) <= 0.5 or dist(new[i], v) <= 0.5 for u, v in added)
+            if len(still) == 1 and not grown_table:
+                g = next(iter(still))
+                if all(any(on_line(q, u, v) or dist(q, u) <= 0.01 for u, v in zip(new, new[1:])) for q in after[g]):
+                    continue  # nét đứng yên nằm trọn trên cạnh vừa dài ra (khung tờ được nới rộng): không có khe hở
+                out.setdefault((g, h), round(dist(p, new[i]), 2))
+    seen: Dict[str, Tuple[str, str, float]] = {}
+    for (g, h), d in out.items():
+        seen.setdefault(g, (g, h, d))
+    return list(seen.values())
 
 
 def _chains(before: Dict[str, Dict[str, Any]], after: Dict[str, Dict[str, Any]], in_sheet: Any) -> List[Tuple[int, List[str]]]:
@@ -273,6 +367,24 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
                 "text": f"Yêu cầu đổi {_fmt(old)} thành {_fmt(new)} chưa làm đổi kích thước nào trên bản vẽ.",
             })
 
+    # Nét hình bị hở ở chỗ nối (số đúng nhưng hình rách)
+    try:
+        ends_after = _line_ends(after_path, folder, rid[:12])
+        torn = _torn_joints(_line_ends(before_path, folder, base_id[:12] if base_id else "original"), ends_after)
+    except Exception:
+        torn = []
+
+    def visible_gap(g: str, gap: float) -> bool:
+        # dưới 1 mm, hoặc mẩu cung bo dài chưa tới 1 mm bị lệch nhẹ: không nhìn ra trên bản vẽ
+        pts = ends_after.get(g) or [[0.0, 0.0]]
+        size = max(abs(p[0] - pts[0][0]) + abs(p[1] - pts[0][1]) for p in pts)
+        return gap >= 1.0 and (gap >= 2.0 or size >= 1.0)
+    torn = [t for t in torn if visible_gap(t[0], t[2])]
+    if torn:
+        issues.append({"kind": "net_ho", "text": f"{len(torn)} nét hình bị hở ở chỗ nối sau khi sửa (hở tới "
+                                                 f"{_fmt(max(d for _, _, d in torn))} mm).",
+                       "handles": [g for g, _, _ in torn]})
+
     # Phần được yêu cầu (khi câu lệnh nêu tên chi tiết / đặc trưng): đổi trúng chỗ ngoài phần này = đổi nhầm
     try:
         from backend.services.drawing_understanding_service import focus_for_request
@@ -296,8 +408,44 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
                     return True
             return False
 
+        discs: List[Any] = []
+
+        def on_one_disc(a: Any, b: Any) -> bool:
+            """Có thật một hình tròn mà hai số đo này cùng ôm (dù AI gọi là chiều rộng / chiều sâu)."""
+            if not discs:
+                try:
+                    import ezdxf
+
+                    from backend.services.autonomous_dwg_pipeline import _round_shapes
+                    discs.append(_round_shapes(ezdxf.readfile(str(before_path)).modelspace()))
+                except Exception:
+                    discs.append([])
+            return any(abs((c[1], c[2])[s[0]] - (s2 + s1) / 2.0) <= 0.02 * c[3] + 0.1 and abs((c[1], c[2])[o[0]] - (o[1] + o[2]) / 2.0) <= 0.02 * c[3] + 0.1
+                       and abs(2 * c[3] - (s2 - s1)) <= 0.02 * c[3] + 0.1
+                       for s, o in ((a, b),) for s1, s2 in ((s[1], s[2]),) for c in discs[0])
+
+        def same_disc(h: str) -> bool:
+            """Số đo dọc và số đo ngang của cùng một vòng tròn: đổi cùng nhau là đúng."""
+            b = before.get(h) or {}
+            sp, at = b.get("span"), b.get("at")
+            for t in target:
+                bt = before.get(t) or {}
+                tp, ta = bt.get("span"), bt.get("at")
+                if not (sp and at and tp and ta) or tp[0] == sp[0] or abs((tp[2] - tp[1]) - (sp[2] - sp[1])) > 0.05 + 0.002 * (sp[2] - sp[1]):
+                    continue
+                pad = 0.3 * (tp[2] - tp[1])
+                if ((any("kính" in str((info.get(k) or {}).get("feature") or "").lower() for k in (h, t)) or on_one_disc(sp, tp))
+                        and tp[1] - pad <= at[tp[0]] <= tp[2] + pad and sp[1] - pad <= ta[sp[0]] <= sp[2] + pad):
+                    return True
+            return False
+
         wrong = [h for h, (o, n) in changed.items()
-                 if abs(o - old) <= 0.05 and abs(n - new) <= 0.05 and h not in target and not same_extent(h)]
+                 if abs(o - old) <= 0.05 and abs(n - new) <= 0.05 and h not in target and not same_extent(h) and not same_disc(h)]
+        if wrong:
+            # Chân kích thước nằm trên bản sao CÙNG chi tiết ở tờ khác (nhận theo hình dạng): đổi theo là đúng dù AI gọi tên khác
+            copies = _replica_corners(folder, rev.get("plan_id"), before_path, base_id)
+            wrong = [h for h in wrong if not any(abs(c[0] - at[0]) <= 0.1 and abs(c[1] - at[1]) <= 0.1
+                                                 for at in [(before.get(h) or {}).get("at") or (1e18, 1e18)] for c in copies)]
         if wrong:
             feats = sorted({(info.get(h) or {}).get("feature") or "" for h in wrong} - {""})
             issues.append({

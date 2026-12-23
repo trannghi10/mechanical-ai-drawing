@@ -114,7 +114,11 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             switch (tgt)
             {
                 case Line tl when img is Line il:
-                    tl.StartPoint = il.StartPoint; tl.EndPoint = il.EndPoint; return true;
+                    // Ảnh lật gương có thể ngược chiều: giữ chiều vẽ cũ của nét bản sao
+                    bool flip = (tl.EndPoint - tl.StartPoint).DotProduct(il.EndPoint - il.StartPoint) < 0;
+                    tl.StartPoint = flip ? il.EndPoint : il.StartPoint;
+                    tl.EndPoint = flip ? il.StartPoint : il.EndPoint;
+                    return true;
                 case Arc ta when img is Arc ia:
                     ta.Normal = ia.Normal; ta.Center = ia.Center; ta.Radius = ia.Radius;
                     ta.StartAngle = ia.StartAngle; ta.EndAngle = ia.EndAngle; return true;
@@ -154,6 +158,20 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 // Nét nguồn chỉ bị dời nguyên khối (hình dạng không đổi, vd cả hình chiếu bị đẩy theo lệnh kéo ở hình bên
                 // cạnh): bản sao ở chỗ khác không có gì để đổi.
                 if (IsRigidTranslation(tr, snap)) continue;
+                // Ghép nhầm nét (hình cắt giống một phần hình chiếu): chép sang sẽ xé hình. Bản sao đúng thì các nét đang nối
+                // nhau phải còn nối nhau sau khi chép.
+                if (WouldTear(tr, snap, out int torn, out int joints))
+                {
+                    summary.Add(new ChangeSummaryEntry
+                    {
+                        EntityHandle = snap.Op.Owner,
+                        EntityType = "PartReplica",
+                        ChangeType = "Same-part copy skipped",
+                        BeforeValue = $"{snap.Pairs.Count} paired curves",
+                        AfterValue = $"{torn}/{joints} joints would open"
+                    });
+                    continue;
+                }
 
                 // Dời đỉnh (toạ độ của bản sao): điểm cũ -> điểm mới
                 var moves = new List<(Point3d From, Point3d To)>();
@@ -333,6 +351,44 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     AfterValue = $"{replaced} curves replaced, {dimsMoved} dims followed"
                 });
             }
+        }
+
+        private static bool WouldTear(Transaction tr, OpSnap snap, out int torn, out int joints)
+        {
+            torn = 0; joints = 0;
+            var at = new Dictionary<(long, long), List<(Point3d Old, Point3d New)>>();
+            foreach (var pr in snap.Pairs)
+            {
+                if (pr.Source.IsErased || pr.Target.IsErased) continue;
+                if (tr.GetObject(pr.Source, OpenMode.ForRead) is not Entity se || se.IsErased) continue;
+                if (tr.GetObject(pr.Target, OpenMode.ForRead) is not Entity te || te.IsErased || te is not (Line or Arc or Polyline)) continue;
+                var nk = KeyPoints(tr, se);
+                if (nk.Count != pr.SourceKeys.Count) continue;
+                var ends = KeyPoints(tr, te);
+                if (te is Arc) ends = ends.Take(2).ToList();
+                foreach (var tp in ends)
+                {
+                    int best = -1;
+                    double bd = 0.1;
+                    for (int i = 0; i < pr.SourceKeys.Count; i++)
+                    {
+                        double d = pr.SourceKeys[i].TransformBy(snap.M).DistanceTo(tp);
+                        if (d < bd) { bd = d; best = i; }
+                    }
+                    if (best < 0) { torn++; joints++; continue; }   // nét nguồn không trùng nét bản sao: ghép sai
+                    var key = ((long)Math.Round(tp.X / 0.05), (long)Math.Round(tp.Y / 0.05));
+                    if (!at.TryGetValue(key, out var l)) at[key] = l = new List<(Point3d, Point3d)>();
+                    l.Add((tp, nk[best].TransformBy(snap.M)));
+                }
+            }
+            foreach (var l in at.Values)
+            {
+                if (l.Count < 2) continue;
+                joints++;
+                var d0 = l[0].New - l[0].Old;
+                if (l.Any(x => ((x.New - x.Old) - d0).Length > 0.05)) torn++;
+            }
+            return torn > 0 && torn * 10 > joints;
         }
 
         private static bool IsRigidTranslation(Transaction tr, OpSnap snap)

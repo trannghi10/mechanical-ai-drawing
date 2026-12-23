@@ -136,7 +136,7 @@ def main() -> int:
                 if not plan:
                     raise RuntimeError("Bộ lập kế hoạch tự động không tạo được kế hoạch")
                 storage.write_json(storage.folder(doc_id) / "change-plans" / f"{plan['id']}.json", plan)
-                rev = apply_plan(doc_id, plan["id"], confirmed_dependencies=None)
+                rev = apply_plan(doc_id, plan["id"], confirmed_dependencies=None, author_name=SELF_TEST_AUTHOR)
             row["revision"] = rev.get("id")
             review = review_revision(doc_id, rev["id"])
             row["ok"] = review["ok"]

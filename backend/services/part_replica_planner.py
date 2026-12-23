@@ -735,6 +735,44 @@ class _SheetIdentity:
         return src is not None and tgt is not None and bool(self.refs[src] & self.refs[tgt])
 
 
+def plan_bow_twins(doc: Any, msp: Any, edit_batch: Dict[str, Any],
+                   cancelled_boxes: Optional[List[Tuple[float, float, float, float]]] = None) -> int:
+    """Thanh uốn cong vẽ lại ở hình lắp ráp: cùng bán kính, cùng góc đầu và góc cuối. Hình đó thường không ghi khẩu độ, lại lẫn
+    với chi tiết khác nên dò theo cụm nét bỏ sót. Gắn các cung ứng viên vào lệnh sửa khẩu độ; bộ vẽ chỉ uốn khi đủ cả chuỗi cung."""
+    ues = [u for u in (edit_batch.get("universal_dimension_edits") or []) if isinstance(u, dict)]
+    taken = {str(h).upper() for u in ues for h in (u.get("scope_entity_handles") or [])}
+    for r in edit_batch.get("part_replicas") or []:
+        for pr in r.get("pairs") or []:
+            taken.update(str(v).upper() for v in (pr.values() if isinstance(pr, dict) else pr) if isinstance(v, str))
+    arcs = None
+    total = 0
+    for u in ues:
+        d = doc.entitydb.get(str(u.get("target_dim_handle") or ""))
+        if d is None or d.dxftype() != "DIMENSION" or (d.dxf.dimtype & 7) not in (0, 1):
+            continue
+        own = [e for e in (doc.entitydb.get(str(h)) for h in (u.get("scope_entity_handles") or [])) if e is not None and e.dxftype() == "ARC"
+               and float(e.dxf.radius) >= 40.0]
+        feet = [d.dxf.get("defpoint2"), d.dxf.get("defpoint3")]
+        if not own or any(f is None for f in feet):
+            continue
+        ends = [p for e in own for p in (e.start_point, e.end_point)]
+        if not all(any(math.hypot(p.x - f.x, p.y - f.y) <= 0.06 for p in ends) for f in feet):
+            continue
+        if arcs is None:
+            arcs = [e for e in msp.query("ARC") if float(e.dxf.radius) >= 40.0 and str(e.dxf.handle).upper() not in taken
+                    and not any(b[0] <= e.start_point.x <= b[2] and b[1] <= e.start_point.y <= b[3] for b in (cancelled_boxes or []))]
+
+        def _near(a: float, b: float) -> bool:
+            return abs((float(a) - float(b) + 180.0) % 360.0 - 180.0) <= 1.0
+        twins = [str(t.dxf.handle) for t in arcs if any(
+            abs(float(t.dxf.radius) - float(o.dxf.radius)) <= 0.05
+            and (_near(t.dxf.start_angle, o.dxf.start_angle) or _near(t.dxf.end_angle, o.dxf.end_angle)) for o in own)]
+        if twins:
+            u["bow_twin_handles"] = twins
+            total += len(twins)
+    return total
+
+
 def plan_part_replicas(doc: Any, msp: Any, edit_batch: Dict[str, Any], cancelled_boxes: Optional[List[Tuple[float, float, float, float]]] = None,
                        sheets: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Lập lệnh đồng bộ bản sao chi tiết cho mọi lệnh sửa kích thước trong edit_batch (ghi vào edit_batch["part_replicas"])."""

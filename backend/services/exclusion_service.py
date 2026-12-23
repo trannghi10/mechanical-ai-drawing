@@ -4,7 +4,7 @@ from cad.catalog import CAD_LOCK,load_document
 from cad.sheets import excluded_regions,discarded,geometry_index
 from backend.services import catalog_service as storage
 
-VERSION=12
+VERSION=13
 
 
 def exclusions(document_id,items):
