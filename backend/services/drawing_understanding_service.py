@@ -1047,14 +1047,41 @@ def looks_like_dimension_edit(request: str) -> bool:
     return bool(size_word or pair)
 
 
+def _numbers_drawn_as_text(document_id: str) -> bool:
+    """Kích thước bị vẽ rời thành chữ: có nhiều chữ chỉ gồm một con số (72, Ø40, R12, 15.5±0.1)."""
+    import ezdxf
+
+    st = storage.read_status(document_id)
+    doc = ezdxf.readfile(str(storage.folder(document_id) / str(st["dxf"])))
+    n = 0
+    spaces, seen = [doc.modelspace()], set()  # chỉ khối đang được chèn: khối số của kích thước đã xoá không hiện trên bản vẽ
+    while spaces:
+        space = spaces.pop()
+        for ins in space.query("INSERT"):
+            if ins.dxf.name not in seen and ins.dxf.name in doc.blocks:
+                seen.add(ins.dxf.name)
+                spaces.append(doc.blocks[ins.dxf.name])
+        for e in space.query("TEXT MTEXT"):
+            t = (e.plain_text() if e.dxftype() == "MTEXT" else e.dxf.text or "").strip().replace("%%c", "Ø").replace("%%C", "Ø")
+            m = re.fullmatch(r"[ØøRrMm⌀]?\s*(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*(?:±\s*\d+(?:[.,]\d+)?)?", t)
+            if m and float(m.group(1).replace(",", ".")) > 20:  # số nhỏ: số thứ tự, số lượng trong bảng kê
+                n += 1
+                if n >= 3:
+                    return True
+    return False
+
+
 def has_dimension_objects(document_id: str) -> Optional[bool]:
-    """Bản vẽ có đối tượng DIMENSION không (đọc từ catalog đã lập lúc mở file; None nếu chưa biết)."""
+    """Bản vẽ có đối tượng DIMENSION không (đọc từ catalog đã lập lúc mở file). None nếu chưa biết, hoặc bản vẽ hoàn toàn không ghi số
+    nào: khi đó AI đo nét vẽ để sửa. Chỉ False khi con số được vẽ rời bằng chữ (sửa hình thì số cũ vẫn nằm đó)."""
     try:
         cat = json.loads((storage.folder(document_id) / "catalog.json").read_text(encoding="utf-8"))
         counts = cat.get("entity_counts")
         if not isinstance(counts, dict) or not counts:
             return None
-        return int(counts.get("DIMENSION") or 0) > 0
+        if int(counts.get("DIMENSION") or 0) > 0:
+            return True
+        return False if _numbers_drawn_as_text(document_id) else None
     except Exception:
         return None
 

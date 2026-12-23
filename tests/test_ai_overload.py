@@ -147,12 +147,34 @@ def test_all_models_exhausted_message(monkeypatch):
 
 def test_drawing_without_dimensions_blocks_size_edit_but_not_text_edit(monkeypatch, tmp_path):
     import json
+
+    import ezdxf
     from backend.services import catalog_service as storage
     from backend.services import drawing_understanding_service as du
 
     (tmp_path / "catalog.json").write_text(json.dumps({"entity_counts": {"LINE": 10, "INSERT": 3}}), encoding="utf-8")
     monkeypatch.setattr(storage, "folder", lambda d: tmp_path)
-    assert du.has_dimension_objects("x") is False
+    monkeypatch.setattr(storage, "read_status", lambda d: {"dxf": "a.dxf"})
+
+    def drawing(numbers, in_block):
+        doc = ezdxf.new("R2018")
+        doc.modelspace().add_line((0, 0), (100, 0))
+        space = doc.blocks.new("KT") if in_block else doc.modelspace()
+        for i, n in enumerate(numbers):
+            space.add_text(n, dxfattribs={"insert": (i * 10, 5)})
+        if in_block == "chèn":
+            doc.modelspace().add_blockref("KT", (0, 0))
+        doc.saveas(tmp_path / "a.dxf")
+
+    # con số vẽ rời bằng chữ (kể cả trong khối): sửa hình thì số cũ vẫn nằm đó -> chặn và báo rõ
+    for in_block in ("", "chèn"):
+        drawing(["720", "%%c40", "R25", "15.5"], in_block)
+        assert du.has_dimension_objects("x") is False
+    # không ghi số nào (chỉ có số thứ tự bảng kê, hoặc khối số không được chèn): không chặn, AI đo nét vẽ
+    drawing(["1", "2", "3", "4"], "")
+    assert du.has_dimension_objects("x") is None
+    drawing(["720", "40", "25"], "mồ côi")
+    assert du.has_dimension_objects("x") is None
     assert du.looks_like_dimension_edit("đổi 720 thành 750")
     assert du.looks_like_dimension_edit("làm tấm đế dày 3mm")
     assert not du.looks_like_dimension_edit("đổi vật liệu thành SUS304")

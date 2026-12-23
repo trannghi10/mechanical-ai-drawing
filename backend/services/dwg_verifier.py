@@ -103,7 +103,10 @@ def verify_modified_dxf_against_plan(
             continue
         verif_targets.append((dh, float(dv["expected_measurement"])))
 
+    temporary = {str(h).upper() for h in edit_batch.get("measured_dimension_handles") or []}  # đã gỡ khi sửa xong
     for dh, exp_f in verif_targets:
+        if dh in temporary:
+            continue
         ent_m = doc_m.entitydb.get(dh)
         checks_done += 1
         if ent_m is None or ent_m.dxftype() != "DIMENSION":

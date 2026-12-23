@@ -45,6 +45,12 @@ namespace AIDWGEditor.DimensionEngine.Editor
         [JsonPropertyName("part_replicas")]
         public List<PartReplicaOperation> PartReplicas { get; set; } = new();
 
+        [JsonPropertyName("measured_dimensions")]
+        public List<MeasuredDimensionSpec> MeasuredDimensions { get; set; } = new();
+
+        [JsonPropertyName("measured_dimension_handles")]
+        public List<string> MeasuredDimensionHandles { get; set; } = new();
+
         [JsonPropertyName("ellipse_resizes")]
         public List<EllipseResizeOperation> EllipseResizes { get; set; } = new();
 
@@ -380,6 +386,17 @@ namespace AIDWGEditor.DimensionEngine.Editor
                 var initialDimFeet = new Dictionary<ObjectId, (Point3d A, Point3d B)>();
                 var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
                 var msp = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                // Bản vẽ không ghi số ở chỗ cần sửa: chỉ dựng kích thước tạm lên bản chép, không sửa gì khác
+                if (request.MeasuredDimensions.Count > 0)
+                {
+                    MeasuredDimensionHelper.Create(db, tr, msp, request.MeasuredDimensions, result.ChangeSummary);
+                    tr.Commit();
+                    result.Success = true;
+                    result.ModifiedCount = request.MeasuredDimensions.Count;
+                    result.Message = $"Đã dựng {request.MeasuredDimensions.Count} kích thước tạm từ nét vẽ.";
+                    return result;
+                }
 
                 foreach (ObjectId objId in msp)
                 {
@@ -1704,6 +1721,10 @@ namespace AIDWGEditor.DimensionEngine.Editor
                         }
                     }
                 }
+
+                // 7. Gỡ kích thước tạm (bản vẽ gốc không ghi số ở đó)
+                if (request.MeasuredDimensionHandles.Count > 0)
+                    MeasuredDimensionHelper.Remove(db, tr, request.MeasuredDimensionHandles, modifiedIds, result.ChangeSummary);
 
                 tr.Commit();
                 result.Success = true;

@@ -30,6 +30,7 @@ namespace AIDWGEditor.DimensionEngine.Geometry
         }
 
         private readonly List<Shape> _shapes = new();
+        private readonly List<(ObjectId Id, List<Point2d> Pts)> _rims = new();   // đoạn viền rời, có thể nằm trùng trên một hình tròn
         private readonly List<Feet> _feet = new();
         private readonly List<Feet> _all = new();   // mọi kích thước thẳng, để đặt lại chân trên vòng tròn mới
 
@@ -93,6 +94,9 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                         double r = (w + h) * 0.25;
                         if (Math.Abs(w - h) <= 0.01 * r && IsRound(pts, bc, r)) k._shapes.Add(new Shape { Id = id, C = bc, R = r, W = w, H = h, Pts = pts });
                         break;
+                    case Polyline q when q.NumberOfVertices >= 3 && !q.HasBulges && !q.Closed:
+                        k._rims.Add((id, Points(q)));
+                        break;
                 }
             }
             return k;
@@ -154,6 +158,22 @@ namespace AIDWGEditor.DimensionEngine.Geometry
             }
         }
 
+        /// <summary>Đoạn viền rời nằm trùng trên hình tròn vừa đổi cỡ: to ra cùng hình tròn, nếu không viền bị tách đôi.</summary>
+        private void PlaceRims(Transaction tr, Shape s, Point2d c, double k, HashSet<ObjectId> modifiedIds)
+        {
+            foreach (var (id, pts) in _rims)
+            {
+                // nằm trọn trên viền, hoặc đường cong có cả hai đầu chạm viền
+                bool On(Point2d q) => Math.Abs(q.GetDistanceTo(s.C) - s.R) <= 0.003 * s.R;
+                if (id.IsErased || !On(pts[0]) || !On(pts[^1]) || !pts.All(q => q.GetDistanceTo(s.C) <= 1.003 * s.R)) continue;
+                if (tr.GetObject(id, OpenMode.ForRead) is not Polyline p || p.NumberOfVertices != pts.Count) continue;
+                p.UpgradeOpen();
+                for (int i = 0; i < pts.Count; i++) p.SetPointAt(i, c + (pts[i] - s.C) * k);
+                p.RecordGraphicsModified(true);
+                modifiedIds.Add(id);
+            }
+        }
+
         public void Restore(Transaction tr, HashSet<ObjectId> modifiedIds, HashSet<ObjectId> placedDims, List<ChangeSummaryEntry> summary)
         {
             foreach (var s in _shapes)
@@ -186,7 +206,8 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                     double grow = Math.Abs(dw) >= Math.Abs(dh) ? dw : dh;
                     // Hình tròn nhỏ nằm giữa vùng kéo (lỗ, trục) giữ nguyên cỡ như đường tròn thật; đĩa gần bằng vùng kéo thì to ra theo
                     double span = _feet.Max(f => Math.Abs((f.B - f.A).DotProduct(f.Axis)) <= 4 * s.R ? Math.Abs((f.B - f.A).DotProduct(f.Axis)) : 0.0);
-                    k = d ?? (span > 0 && 2 * s.R >= 0.6 * span ? (2 * s.R + grow) / (2 * s.R) : 1.0);
+                    // (thanh mảnh vắt qua giữa một đĩa lớn dày lên thì đĩa cũng giữ nguyên cỡ)
+                    k = d ?? (span > 0 && 2 * s.R >= 0.6 * span && 2 * s.R <= 1.5 * span ? (2 * s.R + grow) / (2 * s.R) : 1.0);
                     if (k <= 1e-3) continue;
                     c = bc;
                     p.UpgradeOpen();
@@ -195,7 +216,11 @@ namespace AIDWGEditor.DimensionEngine.Geometry
                 }
                 else continue;
                 modifiedIds.Add(s.Id);
-                if (Math.Abs(k - 1) * s.R > 1e-6) PlaceFeet(tr, s, c, k, modifiedIds, placedDims);
+                if (Math.Abs(k - 1) * s.R > 1e-6)
+                {
+                    PlaceFeet(tr, s, c, k, modifiedIds, placedDims);
+                    PlaceRims(tr, s, c, k, modifiedIds);
+                }
                 summary.Add(new ChangeSummaryEntry
                 {
                     EntityHandle = s.Id.Handle.ToString(),

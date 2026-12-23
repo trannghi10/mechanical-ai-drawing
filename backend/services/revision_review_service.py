@@ -351,12 +351,49 @@ def review_revision(document_id: str, revision_id: str) -> Dict[str, Any]:
         txt = str(x.get("shown") or x.get("override") or "")
         return any(abs(float(t) - value) <= 0.05 for t in re.findall(r"\d+(?:\.\d+)?", txt))
 
+    places: List[Dict[str, Any]] = []
+    try:
+        plan_id = re.sub(r"[^0-9a-fA-F]", "", str(rev.get("plan_id") or ""))
+        plan_file = folder / "change-plans" / f"{plan_id}.json"
+        if plan_id and plan_file.is_file():
+            places = list(json.loads(plan_file.read_text(encoding="utf-8")).get("measured_places") or [])
+    except Exception:
+        places = []
+    drawn: List[Any] = []
+
+    def measured_of(value: float) -> List[Dict[str, Any]]:
+        return [s for s in places if abs(float(s.get("value") or 0.0) - value) <= 1e-3]
+
+    def remeasure(s: Dict[str, Any], new: float) -> str:
+        """Mô tả sai lệch của một chỗ không ghi số; chuỗi rỗng nếu nét vẽ đã đúng (hoặc chỗ đó không lần theo nét được)."""
+        from backend.services.geometry_measure_service import half_moved, measure_after
+
+        if not drawn:
+            import ezdxf
+
+            drawn.extend([ezdxf.readfile(str(before_path)), ezdxf.readfile(str(after_path))])
+        real = measure_after(drawn[0], drawn[1], dict(s, want=new))
+        if real is None:
+            return ""
+        if abs(real - new) > max(0.06, 0.004 * new):
+            return f"nét vẽ đang dài {_fmt(round(real, 2))} mm"
+        return "chỉ một phần nét của mép được dời, hình bị lệch" if half_moved(drawn[0], drawn[1], s) else ""
+
     notes: List[str] = []
     direct_groups: Dict[Tuple[float, float], set] = {}
     for old, new in pairs:
         hits = [h for h, (o, n) in changed.items()
                 if shows(before[h], o, old) and shows(after[h], n, new)]
         direct_groups[(old, new)] = {str((info.get(h) or {}).get("group") or "") for h in hits} - {""}
+        if not hits and not shown_on_drawing(old) and measured_of(old):
+            # Bản vẽ không ghi số này, AI đã đo nét vẽ để tìm chỗ: soát bằng cách đo lại chính nét vẽ đó sau khi sửa
+            wrong = [w for w in (remeasure(s, new) for s in measured_of(old)) if w]
+            if wrong:
+                issues.append({"kind": "chua_doi", "text": f"{len(wrong)}/{len(measured_of(old))} chỗ dài {_fmt(old)} mm (bản vẽ không ghi số) "
+                                                           f"chưa thành {_fmt(new)} mm: {wrong[0]}."})
+            else:
+                notes.append(f"Bản vẽ không ghi số {_fmt(old)} mm: AI đã đo nét vẽ, sửa {len(measured_of(old))} chỗ thành {_fmt(new)} mm.")
+            continue
         if not hits and not shown_on_drawing(old):
             # Số cũ không có trên bản vẽ: bộ lập kế hoạch đã báo bỏ qua cặp này — không phải lỗi sửa.
             notes.append(f"Bản vẽ không có kích thước nào đang ghi {_fmt(old)} mm nên không đổi {_fmt(old)} thành {_fmt(new)}.")
